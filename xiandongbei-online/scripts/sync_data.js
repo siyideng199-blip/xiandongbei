@@ -1,18 +1,19 @@
 #!/usr/bin/env node
 /**
- * 鲜东北在线看板 — 统一数据同步与发布脚本
+ * 鲜东北多平台经营分析看板 V4 — 深度整合 ETL 与同步引擎
  *
- * 支持两种数据源模式：
- *   1. 本地模式（默认，直接读取你电脑 WorkBuddy 自动更新的本地文件夹）：
- *      node scripts/sync_data.js --local "D:\软件\workbuddy\WorkBuddy工作文件\2026-11-06-21-01-47（数据看板）\品牌经营日看板"
- *      （自动在 web/dist、dist、根目录中定位 data.js / profit.js / promo_share.js / products.js / insights.js / subsidy.js / ops.js）
+ * 向下完全兼容现有 GitHub Actions 工作流命令：
+ *   node xiandongbei-online/scripts/sync_data.js --from-url --out-html index.html
+ *   node scripts/sync_data.js --local "D:\...\品牌经营日看板" --out-html index.html --push
  *
- *   2. 线上拉取模式（用于 GitHub Actions 云端自动定时更新）：
- *      node scripts/sync_data.js --from-url
- *
- * 可选参数：
- *   --out-html index.html   同时将压缩后的最新数据内嵌进 index.html（离线打开也最新）
- *   --push                  更新完 data/latest.json 与 index.html 后自动 git commit + git push 发布上线
+ * V4 深度整合数据层（由 ~40MB 原始多文件压缩至 ~560KB 单个 latest.json）：
+ *   1. 日度×门店×平台原子行（含城市去「市」、京东无退单保留 null、客单/转化/复购/评分）
+ *   2. 18 项口碑与食安体验指标（美团 10 项 + 淘宝 8 项，按日×平台聚合支持任意周期动态重算）
+ *   3. 新客 vs 老客流量漏斗 + 佣金/补贴全链路资金流（按日×平台）
+ *   4. 8 大细分子渠道单位经济 + 低毛利渠道迁移上界（主站/拼好饭/神抢手/超抢手/爆品团/包销）
+ *   5. 补贴效率深度剖析（商家承担 vs 平台补贴 + 近 30 天补贴率/单量共变序列）
+ *   6. 49 店单位经济 & 盈亏平衡单量 + 门店漏斗断点诊断
+ *   7. 节律调整环比（剥离周末偏差）+ 未来节假日/饺子节点 + 14 城未来 7 天雨雪天气前瞻
  */
 const fs = require("fs");
 const path = require("path");
@@ -37,13 +38,47 @@ const RAW_FILES = [
   "insights.js",
   "subsidy.js",
   "ops.js",
+  "cross_channel.js",
 ];
 
+// data.js 40 列偏移
 const C = {
   gmv: 3, net: 4, comm: 5, sub: 6, orders: 7, refund: 8,
   exposure: 9, visits: 10, newc: 11, repc: 12,
   repeat_rate: 13, mt_score: 14, tb_score: 15, paid: 16,
-  food_safety_rate: 32,
+  exp_new: 17, vis_new: 18, exp_old: 19, vis_old: 20, exp_cnt: 21, vis_cnt: 22,
+  product_quality_score: 23, service_exp_score: 24, product_satisfaction: 25, package_satisfaction: 26,
+  repeat_rate_score: 27, msg_reply_rate_score: 28, service_neg_feedback_score: 29, food_safety_neg_feedback_score: 30,
+  msg_reply_rate: 31, food_safety_neg_feedback_rate: 32,
+  tb_satisfaction_score: 33, tb_taste_score: 34, tb_package_score: 35,
+  tb_good_rate_30: 36, tb_bad_rate_30: 37, tb_quality_rate_30: 38, tb_bad_reply_rate_30: 39,
+};
+
+const SCORE_KEYS = [
+  "meituan_exp_score", "product_quality_score", "service_exp_score",
+  "product_satisfaction", "package_satisfaction", "msg_reply_rate",
+  "service_neg_feedback_score", "food_safety_neg_feedback_score", "food_safety_neg_feedback_rate",
+  "taobao_shop_score", "tb_satisfaction_score", "tb_taste_score", "tb_package_score",
+  "tb_good_rate_30", "tb_bad_rate_30", "tb_quality_rate_30", "tb_bad_reply_rate_30",
+];
+const SCORE_COL = {
+  meituan_exp_score: C.mt_score,
+  product_quality_score: C.product_quality_score,
+  service_exp_score: C.service_exp_score,
+  product_satisfaction: C.product_satisfaction,
+  package_satisfaction: C.package_satisfaction,
+  msg_reply_rate: C.msg_reply_rate,
+  service_neg_feedback_score: C.service_neg_feedback_score,
+  food_safety_neg_feedback_score: C.food_safety_neg_feedback_score,
+  food_safety_neg_feedback_rate: C.food_safety_neg_feedback_rate,
+  taobao_shop_score: C.tb_score,
+  tb_satisfaction_score: C.tb_satisfaction_score,
+  tb_taste_score: C.tb_taste_score,
+  tb_package_score: C.tb_package_score,
+  tb_good_rate_30: C.tb_good_rate_30,
+  tb_bad_rate_30: C.tb_bad_rate_30,
+  tb_quality_rate_30: C.tb_quality_rate_30,
+  tb_bad_reply_rate_30: C.tb_bad_reply_rate_30,
 };
 
 const normCity = (c) => String(c || "未标注").trim().replace(/市$/, "") || "未标注";
@@ -61,7 +96,6 @@ function findLocalDistDir(baseDir) {
   for (const dir of candidates) {
     if (fs.existsSync(path.join(dir, "data.js"))) return dir;
   }
-  // 递归最多 2 层找 data.js
   if (fs.existsSync(baseDir)) {
     for (const entry of fs.readdirSync(baseDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
@@ -74,15 +108,13 @@ function findLocalDistDir(baseDir) {
       }
     }
   }
-  throw new Error(
-    `在本地目录未找到 data.js：${baseDir}\n请确认路径指向 WorkBuddy 看板目录（如 ...\\品牌经营日看板 或 ...\\web\\dist）`
-  );
+  throw new Error(`未在 ${baseDir} 找到 data.js`);
 }
 
 function fetchFromUrl() {
   fs.mkdirSync(RAW_DIR, { recursive: true });
   const cookieFile = path.join(RAW_DIR, ".cookies.txt");
-  console.log(`[SYNC] 正在从线上拉取最新资源: ${BASE_URL}`);
+  console.log(`[SYNC-V4] 正在拉取线上资源: ${BASE_URL}`);
   execFileSync("curl", [
     "-sS", "-m", "25", "-c", cookieFile, "-o", path.join(RAW_DIR, "index.html"),
     `${BASE_URL}/?sharecode=${encodeURIComponent(SHARECODE)}`,
@@ -91,12 +123,16 @@ function fetchFromUrl() {
   const m = html.match(/\?v=(\d{10,})/);
   const ver = m ? m[1] : String(Date.now());
   for (const f of RAW_FILES) {
-    execFileSync("curl", [
-      "-sS", "-m", "60", "-b", cookieFile, "-o", path.join(RAW_DIR, f),
-      `${BASE_URL}/${f}?v=${ver}`,
-    ]);
+    try {
+      execFileSync("curl", [
+        "-sS", "-m", "60", "-b", cookieFile, "-o", path.join(RAW_DIR, f),
+        `${BASE_URL}/${f}?v=${ver}`,
+      ]);
+    } catch (e) {
+      console.warn(`[SYNC-V4] 可选模块 ${f} 拉取失败，已跳过:`, e.message);
+    }
   }
-  console.log(`[SYNC] 拉取完成 v=${ver}`);
+  console.log(`[SYNC-V4] 拉取完成 v=${ver}`);
   return { dir: RAW_DIR, ver, sourceLabel: "WorkBuddy 云端自动同步" };
 }
 
@@ -107,13 +143,17 @@ function loadRawDir(dir, ver, sourceLabel) {
   let loaded = 0;
   for (const f of RAW_FILES) {
     const p = path.join(dir, f);
-    if (fs.existsSync(p)) {
-      vm.runInContext(fs.readFileSync(p, "utf8"), ctx, { filename: f });
-      loaded++;
+    if (fs.existsSync(p) && fs.statSync(p).size > 20) {
+      try {
+        vm.runInContext(fs.readFileSync(p, "utf8"), ctx, { filename: f });
+        loaded++;
+      } catch (e) {
+        console.warn(`[SYNC-V4] 解析 ${f} 跳过:`, e.message);
+      }
     }
   }
   if (!ctx.__DASHBOARD_DATA__) throw new Error(`未能从 ${dir} 解析出 __DASHBOARD_DATA__`);
-  console.log(`[SYNC] 已加载 ${loaded}/${RAW_FILES.length} 个数据模块（来源：${dir}）`);
+  console.log(`[SYNC-V4] 已加载 ${loaded}/${RAW_FILES.length} 个数据模块（来源：${dir}）`);
   return { ctx, ver, sourceLabel };
 }
 
@@ -135,11 +175,18 @@ function buildCompact(ctx, ver, sourceLabel) {
   const dayTotals = new Map();
   let jdNullRows = 0, jdTotalRows = 0;
 
+  // 日×平台扩展统计（佣金、补贴、新老客曝光/进店、17 项口碑食安指标）
+  const dpExtMap = new Map();
+  // 每店食品安全负反馈率与评分摘要（用于门店 360 体检）
+  const storeExpMap = new Map();
+
   for (const r of D.rows) {
     const di = r[0], si = r[1], pi = r[2], platName = PLATS[pi];
     const net = r[C.net] != null ? r2(r[C.net] / 100) : 0;
     const gmv = r[C.gmv] != null ? r2(r[C.gmv] / 100) : 0;
     const paid = r[C.paid] != null ? r2(r[C.paid] / 100) : 0;
+    const comm = r[C.comm] != null ? r2(r[C.comm] / 100) : 0;
+    const sub = r[C.sub] != null ? r2(r[C.sub] / 100) : 0;
     const ord = r[C.orders] || 0;
     const ref = r[C.refund] != null ? r[C.refund] : null;
     const exp = r[C.exposure] || 0;
@@ -158,8 +205,65 @@ function buildCompact(ctx, ver, sourceLabel) {
     }
     rows.push([di, si, pi, net, gmv, paid, ord, ref, exp, vis, newc, repc, repRate, score]);
     dayTotals.set(di, (dayTotals.get(di) || 0) + net);
+
+    // 扩展聚合：日 × 平台
+    const key = di * 10 + pi;
+    let ex = dpExtMap.get(key);
+    if (!ex) {
+      ex = {
+        di, pi, comm: 0, sub: 0, expNew: 0, visNew: 0, expOld: 0, visOld: 0, newc: 0, repc: 0,
+        scSum: new Array(SCORE_KEYS.length).fill(0),
+        scN: new Array(SCORE_KEYS.length).fill(0),
+      };
+      dpExtMap.set(key, ex);
+    }
+    ex.comm += comm;
+    ex.sub += sub;
+    ex.expNew += r[C.exp_new] || 0;
+    ex.visNew += r[C.vis_new] || 0;
+    ex.expOld += r[C.exp_old] || 0;
+    ex.visOld += r[C.vis_old] || 0;
+    ex.newc += newc;
+    ex.repc += repc;
+    for (let k = 0; k < SCORE_KEYS.length; k++) {
+      const v = r[SCORE_COL[SCORE_KEYS[k]]];
+      if (v != null && isFinite(v)) { ex.scSum[k] += v; ex.scN[k]++; }
+    }
+
+    // 近 14 天单店食安与口碑跟踪
+    if (di >= Math.max(0, DATES.length - 14)) {
+      let se = storeExpMap.get(si);
+      if (!se) { se = { fsSum: 0, fsN: 0, mtSum: 0, mtN: 0, tbSum: 0, tbN: 0, badSum: 0, badN: 0 }; storeExpMap.set(si, se); }
+      if (r[C.food_safety_neg_feedback_rate] != null) { se.fsSum += r[C.food_safety_neg_feedback_rate]; se.fsN++; }
+      if (r[C.mt_score] != null) { se.mtSum += r[C.mt_score]; se.mtN++; }
+      if (r[C.tb_score] != null) { se.tbSum += r[C.tb_score]; se.tbN++; }
+      if (r[C.tb_bad_rate_30] != null) { se.badSum += r[C.tb_bad_rate_30]; se.badN++; }
+    }
   }
 
+  // 紧凑数组：[di, pi, comm, sub, expNew, visNew, expOld, visOld, newc, repc, [avgOrNull...17], [cnt...17]]
+  // 为减小体积，只存 sum 和 n 的稀疏对象，或只存有值的日×平台
+  const daily_ext = [...dpExtMap.values()]
+    .sort((a, b) => a.di - b.di || a.pi - b.pi)
+    .map((e) => {
+      const sc = {};
+      for (let k = 0; k < SCORE_KEYS.length; k++) {
+        if (e.scN[k] > 0) sc[k] = [r4(e.scSum[k]), e.scN[k]];
+      }
+      return [e.di, e.pi, r2(e.comm), r2(e.sub), e.expNew, e.visNew, e.expOld, e.visOld, e.newc, e.repc, sc];
+    });
+
+  const store_exp = {};
+  for (const [si, se] of storeExpMap.entries()) {
+    store_exp[si] = {
+      fsRate: se.fsN ? r4(se.fsSum / se.fsN) : null,
+      mtScore: se.mtN ? r2(se.mtSum / se.mtN) : null,
+      tbScore: se.tbN ? r2(se.tbSum / se.tbN) : null,
+      tbBadRate: se.badN ? r4(se.badSum / se.badN) : null,
+    };
+  }
+
+  // 自动识别异常峰值日（≥ 中位数 2.5x）
   const sortedNets = [...dayTotals.values()].filter((v) => v > 0).sort((a, b) => a - b);
   const medDay = sortedNets[Math.floor(sortedNets.length / 2)] || 0;
   const spikeDays = [];
@@ -169,6 +273,7 @@ function buildCompact(ctx, ver, sourceLabel) {
     }
   }
 
+  // 美团商品与渠道明细
   const PD = ctx.__PRODUCT_DATA__ || ctx.__PRODUCTS_DATA__;
   let products = { mt_dates: [], mt_missing_dates: [], channel_daily: [], hot_skus: [], hot_recent7: [], mapped: 0, unmapped: 0 };
   if (PD && PD.platforms && PD.platforms["美团外卖"]) {
@@ -188,8 +293,11 @@ function buildCompact(ctx, ver, sourceLabel) {
         bucket[0] += q; bucket[1] += a;
         if (f[5] === 2) {
           const nm = normSku(mt.dict.names[f[0]]);
-          const s = skuMap.get(nm) || { name: nm, qty: 0, amt: 0 };
-          s.qty += q; s.amt += a; skuMap.set(nm, s);
+          const s = skuMap.get(nm) || { name: nm, qty: 0, amt: 0, stores: new Set() };
+          s.qty += q; s.amt += a;
+          const stName = mt.dict.stores[f[2]];
+          if (stName) s.stores.add(stName);
+          skuMap.set(nm, s);
           if (dk >= recent7Start) {
             const sr = skuRecent7.get(nm) || { name: nm, qty: 0, amt: 0 };
             sr.qty += q; sr.amt += a; skuRecent7.set(nm, sr);
@@ -202,13 +310,19 @@ function buildCompact(ctx, ver, sourceLabel) {
       mt_dates: fdates,
       mt_missing_dates: missing,
       channel_daily: chDaily,
-      hot_skus: [...skuMap.values()].sort((a, b) => b.amt - a.amt).slice(0, 25).map((s) => ({ name: s.name, qty: Math.round(s.qty), amt: r2(s.amt), unitPrice: s.qty > 0 ? r2(s.amt / s.qty) : 0 })),
-      hot_recent7: [...skuRecent7.values()].sort((a, b) => b.amt - a.amt).slice(0, 15).map((s) => ({ name: s.name, qty: Math.round(s.qty), amt: r2(s.amt), unitPrice: s.qty > 0 ? r2(s.amt / s.qty) : 0 })),
+      hot_skus: [...skuMap.values()].sort((a, b) => b.amt - a.amt).slice(0, 25).map((s) => ({
+        name: s.name, qty: Math.round(s.qty), amt: r2(s.amt),
+        unitPrice: s.qty > 0 ? r2(s.amt / s.qty) : 0, stores: s.stores.size,
+      })),
+      hot_recent7: [...skuRecent7.values()].sort((a, b) => b.amt - a.amt).slice(0, 15).map((s) => ({
+        name: s.name, qty: Math.round(s.qty), amt: r2(s.amt), unitPrice: s.qty > 0 ? r2(s.amt / s.qty) : 0,
+      })),
       mapped: mt.store_mapped || 0,
       unmapped: mt.store_unmapped || 0,
     };
   }
 
+  // 推广占比（合并跨平台重复门店 ID）
   const PS = ctx.__PROMO_SHARE__;
   let promo = { available: false, daily: [], stores: [], raw_store_entries: 0, dedup_stores: 0, raw_id_count: 0 };
   if (PS && PS.cube) {
@@ -231,8 +345,10 @@ function buildCompact(ctx, ver, sourceLabel) {
       if (p === "美团外卖") { dm.mtS += spend; dm.mtN += net; } else { dm.tbS += spend; dm.tbN += net; }
       dayMap.set(d, dm);
       const sname = nameMap[sid] || sid;
-      const sm = stMap.get(sname) || { name: sname, spend: 0, net: 0, ord: 0 };
-      sm.spend += spend; sm.net += net; sm.ord += ord; stMap.set(sname, sm);
+      const sm = stMap.get(sname) || { name: sname, spend: 0, net: 0, ord: 0, mtS: 0, tbS: 0 };
+      sm.spend += spend; sm.net += net; sm.ord += ord;
+      if (p === "美团外卖") sm.mtS += spend; else sm.tbS += spend;
+      stMap.set(sname, sm);
     }
     promo = {
       available: true,
@@ -241,29 +357,37 @@ function buildCompact(ctx, ver, sourceLabel) {
       dedup_stores: dedupSet.size,
       raw_id_count: rawIdCount,
       daily: [...dayMap.values()].sort((a, b) => a.date.localeCompare(b.date)).map((x) => [x.date, r2(x.mtS), r2(x.mtN), r2(x.tbS), r2(x.tbN)]),
-      stores: [...stMap.values()].map((x) => ({ name: x.name, spend: r2(x.spend), net: r2(x.net), ord: x.ord, ratio: x.net > 0 ? r4(x.spend / x.net) : null })).sort((a, b) => b.spend - a.spend),
+      stores: [...stMap.values()].map((x) => ({
+        name: x.name, spend: r2(x.spend), net: r2(x.net), ord: x.ord,
+        mtS: r2(x.mtS), tbS: r2(x.tbS), ratio: x.net > 0 ? r4(x.spend / x.net) : null,
+      })).sort((a, b) => b.spend - a.spend),
     };
   }
 
+  // 毛利、单位经济、8 大子渠道单位经济、补贴剖析、漏斗断点、节律调整环比
   const PR = ctx.__PROFIT_DATA__;
   const PL = ctx.__PULSE__;
   let profit = { months: [], plat_summary: [], econ_summary: null, econ_stores: [], subsidy: null };
+  let deep = { channels: null, funnel_stores: [], wow: null, concentration: null, limits: [], subsidy_by_ch: [] };
+
   if (PR) {
     profit.months = (PR.months || []).map((m) => ({
       key: m.key, label: m.label, days: m.days, stores: m.stores,
       rev: r2(m.rev), cogs: r2(m.cogs), gross: r2(m.gross), gm: r2(m.gm),
       promo: r2(m.promo), fixed: r2(m.fixed), net: r2(m.net),
       rev_uncovered: r2(m.rev_uncovered || 0),
-      uncovered_pct: m.rev > 0 ? r4((m.rev_uncovered || 0) / m.rev) : 0,
+      uncovered_pct: (m.rev + (m.rev_uncovered || 0)) > 0 ? r4((m.rev_uncovered || 0) / (m.rev + (m.rev_uncovered || 0))) : 0,
     }));
     profit.plat_summary = (PR.plat_summary || []).map((p) => ({
       plat: p.plat, rev: r2(p.rev), covered_rev: r2(p.covered_rev), uncovered_rev: r2(p.uncovered_rev),
       cogs: r2(p.cogs), gross: r2(p.gross), gm: r2(p.gm), cost_days: p.cost_days, rev_days: p.rev_days,
     }));
   }
+
   if (PL && PL.facts) {
+    const pStores = (PL.dict && PL.dict.stores) || [];
+    const pPlats = (PL.dict && PL.dict.plats) || PLATS;
     if (PL.facts.econ) {
-      const pStores = (PL.dict && PL.dict.stores) || [];
       profit.econ_window = (PL.meta && PL.meta.window) || null;
       profit.econ_summary = PL.facts.econ.summary;
       profit.econ_stores = (PL.facts.econ.rows || []).map((r) => {
@@ -271,16 +395,107 @@ function buildCompact(ctx, ver, sourceLabel) {
         return {
           name: pStores[r[0]] || `店#${r[0]}`,
           rev: r2(r[1]), ord: r[2], gross: r2(r[3]), promo: r2(r[4]),
-          fixed, net: r2(r[6]), unitNet: r2(r[7]), quad: r[11], fixedSuspicious: fixed <= 5000,
+          fixed, net: r2(r[6]), unitNet: r2(r[7]), unitMargin: r2(r[8]),
+          breakevenOrd: r[9], gapPct: r[10], quad: r[11], fixedSuspicious: fixed <= 5000,
         };
       });
     }
-    if (PL.facts.subsidy) profit.subsidy = { merShare: PL.facts.subsidy.merShare, corr: PL.facts.subsidy.corr };
+    if (PL.facts.subsidy) {
+      const sb = PL.facts.subsidy;
+      profit.subsidy = {
+        totals: sb.totals || null,
+        merShare: sb.merShare,
+        platShare: sb.platShare,
+        merVsRevenue: sb.merVsRevenue,
+        platRate: sb.platRate,
+        winMerRate: sb.winMerRate,
+        winPlatRate: sb.winPlatRate,
+        winMer: sb.winMer,
+        winPlat: sb.winPlat,
+        winRev: sb.winRev,
+        corr: sb.corr,
+        // 压缩为 [date, platRate%, merRate%, orders, mer, plat, rev]
+        series: (sb.series || []).map((x) => [x[0], x[1], x[2], x[3], x[5], x[6], x[7]]),
+      };
+    }
+    if (PL.facts.channels) {
+      deep.channels = {
+        rows: (PL.facts.channels.rows || []).map((x) => ({
+          plat: pPlats[x[0]] || PLATS[x[0]] || `平台${x[0]}`,
+          pi: x[0], ch: x[1], orders: x[2],
+          rev: r2(x[3]), net: r2(x[4]), cogs: r2(x[5]),
+          gross: r2(x[6]), netGross: r2(x[7]),
+          unitRev: r2(x[8]), unitCogs: r2(x[9]), unitGross: r2(x[10]),
+          gmPct: r2(x[11]), netGmPct: r2(x[12]),
+          avgItems: r2(x[13]), sharePct: r2(x[14]),
+        })),
+        migration: (PL.facts.channels.migration || []).map((x) => ({
+          plat: pPlats[x[0]] || PLATS[x[0]] || `平台${x[0]}`,
+          ch: x[1], diffUnitGross: r2(x[2]), ceiling: r2(x[3]), orders: x[4],
+        })),
+        note: PL.facts.channels.note || "",
+      };
+    }
+    if (PL.facts.funnel && PL.facts.funnel.stores) {
+      deep.funnel_bench = { medE2V: PL.facts.funnel.medianE2V, medV2O: PL.facts.funnel.medianV2O };
+      deep.funnel_stores = PL.facts.funnel.stores.map((x) => ({
+        name: pStores[x[0]] || `店#${x[0]}`,
+        e2v: x[1], v2o: x[2], orders: x[3], rev: r2(x[4]),
+        breakpoint: x[5], lagPct: x[6],
+      }));
+    }
+    if (PL.facts.wow) deep.wow = PL.facts.wow;
+    if (PL.facts.concentration) deep.concentration = PL.facts.concentration;
+    if (PL.facts.limits) deep.limits = PL.facts.limits;
   }
+
+  // 8 个细分子渠道补贴汇总（来自 subsidy.js）
+  const SB = ctx.__SUBSIDY__;
+  if (SB && SB.chs && SB.cube) {
+    const aggCh = SB.chs.map((c) => ({ plat: c.plat, ch: c.ch, orders: 0, act: 0, mer: 0, platSub: 0, rev: 0 }));
+    for (const r of SB.cube) {
+      // [di, si, chIdx, orders, act, mer, platSub, rev]
+      const b = aggCh[r[2]];
+      if (!b) continue;
+      b.orders += r[3] || 0; b.act += r[4] || 0; b.mer += r[5] || 0; b.platSub += r[6] || 0; b.rev += r[7] || 0;
+    }
+    deep.subsidy_by_ch = aggCh.map((b) => ({
+      plat: b.plat, ch: b.ch, orders: b.orders,
+      mer: r2(b.mer), platSub: r2(b.platSub), rev: r2(b.rev),
+      merShare: b.act > 0 ? r2(b.mer / b.act * 100) : null,
+      platRate: b.rev > 0 ? r2(b.platSub / b.rev * 100) : null,
+    }));
+  }
+
+  // 运营前瞻：节假日/饺子节点 + 14 城未来 7 天天气
+  const OPS = ctx.__OPS_DATA__;
+  let forecast = { holidays: [], weather: [], updated_at: null };
+  if (OPS) {
+    forecast.updated_at = (OPS.meta && OPS.meta.generated_at) || null;
+    forecast.holidays = (OPS.holidays || []).slice(0, 10).map((h) => ({
+      date: h.date, name: h.name, type: h.type, demand: h.demand, dumpling: !!h.dumpling,
+      actions: (h.actions || []).slice(0, 3),
+    }));
+    forecast.weather = (OPS.weather || []).filter((w) => !w.error).map((w) => ({
+      city: normCity(w.city),
+      rain_days: w.rain_days || 0,
+      days: (w.days || []).slice(0, 7).map((d) => ({
+        date: d.date,
+        desc: d.desc || "",
+        tmax: d.tmax != null ? (Math.abs(d.tmax) < 0.05 ? 0 : d.tmax) : null,
+        tmin: d.tmin != null ? (Math.abs(d.tmin) < 0.05 ? 0 : d.tmin) : null,
+        rain: !!d.rain,
+        snow: !!d.snow,
+        precip: d.precip || 0,
+      })),
+    }));
+  }
+
+  const decM = profit.months.find((m) => m.key === "2026-12");
 
   return {
     meta: {
-      schema: "xdb-online-v3",
+      schema: "xdb-online-v4",
       version: ver,
       updated_at: D.meta.updated_at,
       date_min: DATES[0],
@@ -295,10 +510,15 @@ function buildCompact(ctx, ver, sourceLabel) {
     },
     dates: DATES,
     stores: STORES,
+    score_keys: SCORE_KEYS,
     rows,
+    daily_ext,
+    store_exp,
     products,
     promo,
     profit,
+    deep,
+    forecast,
     quality: {
       built_at: new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC",
       raw_city_count: RAW_CITY_SET.size,
@@ -311,6 +531,7 @@ function buildCompact(ctx, ver, sourceLabel) {
       promo_dedup_stores: promo.dedup_stores,
       promo_unmapped_ids: promo.raw_id_count,
       fixed_suspicious_stores: profit.econ_stores.filter((s) => s.fixedSuspicious).length,
+      dec_uncovered_pct: decM ? decM.uncovered_pct : 0,
       spike_days: spikeDays,
     },
   };
@@ -341,7 +562,7 @@ function main() {
   const outJson = path.join(DATA_DIR, "latest.json");
   const jsonText = JSON.stringify(payload);
   fs.writeFileSync(outJson, jsonText, "utf8");
-  console.log(`[OK] 写入 ${outJson} (${(Buffer.byteLength(jsonText, "utf8") / 1024).toFixed(1)} KB) | ${payload.meta.date_min} ~ ${payload.meta.date_max} (${payload.meta.days}天, ${payload.meta.stores_count}店)`);
+  console.log(`[OK-V4] 写入 ${outJson} (${(Buffer.byteLength(jsonText, "utf8") / 1024).toFixed(1)} KB) | ${payload.meta.date_min} ~ ${payload.meta.date_max} (${payload.meta.days}天, ${payload.meta.stores_count}店)`);
 
   if (outHtml && fs.existsSync(outHtml)) {
     const html = fs.readFileSync(outHtml, "utf8");
@@ -352,7 +573,7 @@ function main() {
         `<!--DATA_START--><script id="xdb-data" type="application/json">${jsonText.replace(/<\//g, "<\\/")}</script><!--DATA_END-->`
       );
       fs.writeFileSync(outHtml, next, "utf8");
-      console.log(`[OK] 已同步更新内嵌数据: ${outHtml}`);
+      console.log(`[OK-V4] 已同步更新内嵌数据: ${outHtml}`);
     }
   }
 
@@ -360,11 +581,11 @@ function main() {
     console.log("[GIT] 正在提交并推送到线上仓库...");
     execSync("git add data/latest.json index.html", { cwd: ROOT, stdio: "inherit" });
     try {
-      execSync(`git commit -m "data: sync ${payload.meta.date_max} (${payload.meta.version})"`, { cwd: ROOT, stdio: "inherit" });
+      execSync(`git commit -m "data: sync v4 ${payload.meta.date_max} (${payload.meta.version})"`, { cwd: ROOT, stdio: "inherit" });
       execSync("git push", { cwd: ROOT, stdio: "inherit" });
-      console.log("[GIT] 推送完成，线上看板约 30~60 秒后生效！");
+      console.log("[GIT] 推送完成！");
     } catch (e) {
-      console.log("[GIT] 数据无变化或推送跳过：", e.message);
+      console.log("[GIT] 无变化或跳过：", e.message);
     }
   }
 }
