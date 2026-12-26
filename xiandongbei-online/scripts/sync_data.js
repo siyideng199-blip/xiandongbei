@@ -166,7 +166,7 @@ function buildCompact(ctx, ver, sourceLabel) {
   const STORES = D.dim.stores.map((s, si) => ({
     i: si,
     name: s[0],
-    owner: s[1] && s[1] !== "0" ? s[1] : "",
+    owner: s[1] && s[1] !== "0" ? String(s[1]).trim() : "未分配",
     city: normCity(s[2]),
     district: s[3] || "",
   }));
@@ -274,53 +274,120 @@ function buildCompact(ctx, ver, sourceLabel) {
     }
   }
 
-  // 美团商品与渠道明细
+  // 三平台商品与美团渠道明细（V5 扩展：by_plat + hot_all）
   const PD = ctx.__PRODUCT_DATA__ || ctx.__PRODUCTS_DATA__;
-  let products = { mt_dates: [], mt_missing_dates: [], channel_daily: [], hot_skus: [], hot_recent7: [], mapped: 0, unmapped: 0 };
-  if (PD && PD.platforms && PD.platforms["美团外卖"]) {
-    const mt = PD.platforms["美团外卖"];
-    const fdates = Object.keys(mt.facts || {}).filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k)).sort();
-    const fset = new Set(fdates);
-    const missing = DATES.filter((d) => !fset.has(d));
-    const chDaily = [], skuMap = new Map(), skuRecent7 = new Map();
-    const recent7Start = DATES[Math.max(0, DATES.length - 7)];
-    for (const dk of fdates) {
-      const ch = { "常规": [0, 0], "神抢手": [0, 0], "拼好饭": [0, 0], "其他": [0, 0] };
-      for (const f of mt.facts[dk]) {
-        if (f[5] === 0) continue;
-        const cn = f[1] >= 0 ? (mt.dict.channels[f[1]] || "其他") : "其他";
-        const bucket = ch[cn] || ch["其他"];
-        const q = +f[3] || 0, a = +f[4] || 0;
-        bucket[0] += q; bucket[1] += a;
-        if (f[5] === 2) {
-          const nm = normSku(mt.dict.names[f[0]]);
+  let products = {
+    mt_dates: [], mt_missing_dates: [], channel_daily: [], hot_skus: [], hot_recent7: [],
+    mapped: 0, unmapped: 0, by_plat: {}, hot_all: [],
+  };
+  if (PD && PD.platforms) {
+    const platKeyMap = { "美团外卖": "mt", "淘宝闪购": "tb", "京东外卖": "jd" };
+    const allSkuMap = new Map();
+    const byPlat = {};
+
+    for (const pName of ["美团外卖", "淘宝闪购", "京东外卖"]) {
+      const pObj = PD.platforms[pName];
+      if (!pObj || !pObj.facts || !pObj.dict) continue;
+      const pk = platKeyMap[pName];
+      const fdates = Object.keys(pObj.facts).filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k)).sort();
+      const skuMap = new Map();
+      let totalQty = 0, totalAmt = 0;
+
+      for (const dk of fdates) {
+        for (const f of pObj.facts[dk]) {
+          if (f[5] !== 2) continue; // 仅正餐 SKU（剔除 0=引流赠品、1=配料）
+          const q = +f[3] || 0, a = +f[4] || 0;
+          totalQty += q; totalAmt += a;
+          const nm = normSku(pObj.dict.names[f[0]]);
+          if (!nm) continue;
+          const stName = pObj.dict.stores && f[2] >= 0 ? pObj.dict.stores[f[2]] : "";
+
           const s = skuMap.get(nm) || { name: nm, qty: 0, amt: 0, stores: new Set() };
           s.qty += q; s.amt += a;
-          const stName = mt.dict.stores[f[2]];
           if (stName) s.stores.add(stName);
           skuMap.set(nm, s);
-          if (dk >= recent7Start) {
-            const sr = skuRecent7.get(nm) || { name: nm, qty: 0, amt: 0 };
-            sr.qty += q; sr.amt += a; skuRecent7.set(nm, sr);
-          }
+
+          const g = allSkuMap.get(nm) || {
+            name: nm, qty: 0, amt: 0, stores: new Set(),
+            plats: { mt: 0, tb: 0, jd: 0 },
+          };
+          g.qty += q; g.amt += a; g.plats[pk] += a;
+          if (stName) g.stores.add(`${pk}:${stName}`);
+          allSkuMap.set(nm, g);
         }
       }
-      chDaily.push([dk, r2(ch["常规"][1]), Math.round(ch["常规"][0]), r2(ch["神抢手"][1]), Math.round(ch["神抢手"][0]), r2(ch["拼好饭"][1]), Math.round(ch["拼好饭"][0])]);
+
+      byPlat[pName] = {
+        dates_count: fdates.length,
+        date_min: fdates[0] || "",
+        date_max: fdates[fdates.length - 1] || "",
+        total_qty: Math.round(totalQty),
+        total_amt: r2(totalAmt),
+        hot20: [...skuMap.values()].sort((a, b) => b.amt - a.amt).slice(0, 20).map((s) => ({
+          name: s.name, qty: Math.round(s.qty), amt: r2(s.amt),
+          unitPrice: s.qty > 0 ? r2(s.amt / s.qty) : 0, stores: s.stores.size,
+        })),
+      };
     }
-    products = {
-      mt_dates: fdates,
-      mt_missing_dates: missing,
-      channel_daily: chDaily,
-      hot_skus: [...skuMap.values()].sort((a, b) => b.amt - a.amt).slice(0, 25).map((s) => ({
-        name: s.name, qty: Math.round(s.qty), amt: r2(s.amt),
-        unitPrice: s.qty > 0 ? r2(s.amt / s.qty) : 0, stores: s.stores.size,
-      })),
-      hot_recent7: [...skuRecent7.values()].sort((a, b) => b.amt - a.amt).slice(0, 15).map((s) => ({
-        name: s.name, qty: Math.round(s.qty), amt: r2(s.amt), unitPrice: s.qty > 0 ? r2(s.amt / s.qty) : 0,
-      })),
-      mapped: mt.store_mapped || 0,
-      unmapped: mt.store_unmapped || 0,
-    };
+
+    const hotAll = [...allSkuMap.values()].sort((a, b) => b.amt - a.amt).slice(0, 25).map((g) => ({
+      name: g.name, qty: Math.round(g.qty), amt: r2(g.amt),
+      unitPrice: g.qty > 0 ? r2(g.amt / g.qty) : 0,
+      stores: g.stores.size,
+      plats: { mt: r2(g.plats.mt), tb: r2(g.plats.tb), jd: r2(g.plats.jd) },
+    }));
+
+    // 保留美团渠道日度与近 7 天爆品（兼容 V4）
+    const mt = PD.platforms["美团外卖"];
+    if (mt && mt.facts) {
+      const fdates = Object.keys(mt.facts).filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k)).sort();
+      const fset = new Set(fdates);
+      const missing = DATES.filter((d) => !fset.has(d));
+      const chDaily = [], skuMap = new Map(), skuRecent7 = new Map();
+      const recent7Start = DATES[Math.max(0, DATES.length - 7)];
+      for (const dk of fdates) {
+        const ch = { "常规": [0, 0], "神抢手": [0, 0], "拼好饭": [0, 0], "其他": [0, 0] };
+        for (const f of mt.facts[dk]) {
+          if (f[5] === 0) continue;
+          const cn = f[1] >= 0 ? (mt.dict.channels[f[1]] || "其他") : "其他";
+          const bucket = ch[cn] || ch["其他"];
+          const q = +f[3] || 0, a = +f[4] || 0;
+          bucket[0] += q; bucket[1] += a;
+          if (f[5] === 2) {
+            const nm = normSku(mt.dict.names[f[0]]);
+            const s = skuMap.get(nm) || { name: nm, qty: 0, amt: 0, stores: new Set() };
+            s.qty += q; s.amt += a;
+            const stName = mt.dict.stores[f[2]];
+            if (stName) s.stores.add(stName);
+            skuMap.set(nm, s);
+            if (dk >= recent7Start) {
+              const sr = skuRecent7.get(nm) || { name: nm, qty: 0, amt: 0 };
+              sr.qty += q; sr.amt += a; skuRecent7.set(nm, sr);
+            }
+          }
+        }
+        chDaily.push([dk, r2(ch["常规"][1]), Math.round(ch["常规"][0]), r2(ch["神抢手"][1]), Math.round(ch["神抢手"][0]), r2(ch["拼好饭"][1]), Math.round(ch["拼好饭"][0])]);
+      }
+      products = {
+        mt_dates: fdates,
+        mt_missing_dates: missing,
+        channel_daily: chDaily,
+        hot_skus: [...skuMap.values()].sort((a, b) => b.amt - a.amt).slice(0, 25).map((s) => ({
+          name: s.name, qty: Math.round(s.qty), amt: r2(s.amt),
+          unitPrice: s.qty > 0 ? r2(s.amt / s.qty) : 0, stores: s.stores.size,
+        })),
+        hot_recent7: [...skuRecent7.values()].sort((a, b) => b.amt - a.amt).slice(0, 15).map((s) => ({
+          name: s.name, qty: Math.round(s.qty), amt: r2(s.amt), unitPrice: s.qty > 0 ? r2(s.amt / s.qty) : 0,
+        })),
+        mapped: mt.store_mapped || 0,
+        unmapped: mt.store_unmapped || 0,
+        by_plat: byPlat,
+        hot_all: hotAll,
+      };
+    } else {
+      products.by_plat = byPlat;
+      products.hot_all = hotAll;
+    }
   }
 
   // 推广占比（合并跨平台重复门店 ID）
@@ -368,8 +435,12 @@ function buildCompact(ctx, ver, sourceLabel) {
   // 毛利、单位经济、8 大子渠道单位经济、补贴剖析、漏斗断点、节律调整环比
   const PR = ctx.__PROFIT_DATA__;
   const PL = ctx.__PULSE__;
-  let profit = { months: [], plat_summary: [], econ_summary: null, econ_stores: [], subsidy: null };
-  let deep = { channels: null, funnel_stores: [], wow: null, concentration: null, limits: [], subsidy_by_ch: [] };
+  let profit = {
+    months: [], weeks: [], plat_summary: [], plat_month: [],
+    unmatched_count: 0, unmatched_top: [],
+    econ_summary: null, econ_stores: [], subsidy: null,
+  };
+  let deep = { channels: null, funnel_stores: [], wow: null, concentration: null, limits: [], subsidy_by_ch: [], subch_daily: null, subch_totals: [] };
 
   if (PR) {
     profit.months = (PR.months || []).map((m) => ({
@@ -379,9 +450,34 @@ function buildCompact(ctx, ver, sourceLabel) {
       rev_uncovered: r2(m.rev_uncovered || 0),
       uncovered_pct: (m.rev + (m.rev_uncovered || 0)) > 0 ? r4((m.rev_uncovered || 0) / (m.rev + (m.rev_uncovered || 0))) : 0,
     }));
+    profit.weeks = (PR.weeks || []).map((w) => ({
+      key: w.key, label: w.label, days: w.days, stores: w.stores,
+      rev: r2(w.rev), cogs: r2(w.cogs), gross: r2(w.gross), gm: r2(w.gm),
+      promo: r2(w.promo), fixed: r2(w.fixed), net: r2(w.net),
+      rev_uncovered: r2(w.rev_uncovered || 0),
+      uncovered_pct: (w.rev + (w.rev_uncovered || 0)) > 0 ? r4((w.rev_uncovered || 0) / (w.rev + (w.rev_uncovered || 0))) : 0,
+    }));
     profit.plat_summary = (PR.plat_summary || []).map((p) => ({
       plat: p.plat, rev: r2(p.rev), covered_rev: r2(p.covered_rev), uncovered_rev: r2(p.uncovered_rev),
       cogs: r2(p.cogs), gross: r2(p.gross), gm: r2(p.gm), cost_days: p.cost_days, rev_days: p.rev_days,
+    }));
+    profit.plat_month = (PR.plat_month || []).map((x) => ({
+      key: x.key, label: x.label, plat: x.plat,
+      rev: r2(x.rev), cogs: r2(x.cogs), gross: r2(x.gross),
+      gm: x.rev > 0 ? r2((x.gross / x.rev) * 100) : null,
+      covered: !!x.covered,
+    }));
+    const umList = PR.unmatched || [];
+    profit.unmatched_count = umList.length;
+    const umMap = new Map();
+    for (const u of umList) {
+      const k = `${u.plat || ""}||${normSku(u.product)}`;
+      const cur = umMap.get(k) || { plat: u.plat || "", product: normSku(u.product), qty: 0, reason: u.reason || "not_in_card" };
+      cur.qty += +u.qty || 0;
+      umMap.set(k, cur);
+    }
+    profit.unmatched_top = [...umMap.values()].sort((a, b) => b.qty - a.qty).slice(0, 15).map((x) => ({
+      plat: x.plat, product: x.product, qty: Math.round(x.qty), reason: x.reason,
     }));
   }
 
@@ -450,6 +546,52 @@ function buildCompact(ctx, ver, sourceLabel) {
     if (PL.facts.limits) deep.limits = PL.facts.limits;
   }
 
+  // 8 个细分子渠道 55 天日度演化（来自 cross_channel.js）
+  const CC = ctx.__CROSS_CHAN__;
+  if (CC && CC.chs && CC.meta && Array.isArray(CC.meta.days) && Array.isArray(CC.cube)) {
+    const chCount = CC.chs.length;
+    const dayBuckets = CC.meta.days.map(() => ({
+      rev: new Array(chCount).fill(0),
+      ord: new Array(chCount).fill(0),
+      gross: new Array(chCount).fill(0),
+    }));
+    const totals = CC.chs.map((c) => ({
+      idx: c.idx, plat: c.plat, ch: c.ch, k: c.k,
+      ord: 0, rev: 0, cogs: 0,
+    }));
+    for (const r of CC.cube) {
+      // [di, si, chIdx, ord, rev, cogs]
+      const di = r[0], ci = r[2], ord = +r[3] || 0, rev = +r[4] || 0, cogs = +r[5] || 0;
+      if (ci < 0 || ci >= chCount) continue;
+      totals[ci].ord += ord;
+      totals[ci].rev += rev;
+      totals[ci].cogs += cogs;
+      if (di >= 0 && di < dayBuckets.length) {
+        dayBuckets[di].rev[ci] += rev;
+        dayBuckets[di].ord[ci] += ord;
+        dayBuckets[di].gross[ci] += (rev - cogs);
+      }
+    }
+    deep.subch_daily = {
+      chs: CC.chs.map((c) => ({ idx: c.idx, plat: c.plat, ch: c.ch, k: c.k })),
+      rows: CC.meta.days.map((d, di) => [
+        d,
+        dayBuckets[di].rev.map(r2),
+        dayBuckets[di].ord.map((v) => Math.round(v)),
+        dayBuckets[di].gross.map(r2),
+      ]),
+    };
+    deep.subch_totals = totals.map((t) => {
+      const gross = t.rev - t.cogs;
+      return {
+        idx: t.idx, plat: t.plat, ch: t.ch, k: t.k,
+        ord: Math.round(t.ord), rev: r2(t.rev), cogs: r2(t.cogs), gross: r2(gross),
+        gmPct: t.rev > 0 ? r2((gross / t.rev) * 100) : null,
+        unitGross: t.ord > 0 ? r2(gross / t.ord) : null,
+      };
+    });
+  }
+
   // 8 个细分子渠道补贴汇总（来自 subsidy.js）
   const SB = ctx.__SUBSIDY__;
   if (SB && SB.chs && SB.cube) {
@@ -468,9 +610,9 @@ function buildCompact(ctx, ver, sourceLabel) {
     }));
   }
 
-  // 运营前瞻：节假日/饺子节点 + 14 城未来 7 天天气
+  // 运营前瞻：节假日/饺子节点 + 14 城未来 7 天天气 + 优先级行动剧本与单店处方
   const OPS = ctx.__OPS_DATA__;
-  let forecast = { holidays: [], weather: [], updated_at: null };
+  let forecast = { holidays: [], weather: [], recs: [], store_recs: {}, updated_at: null };
   if (OPS) {
     forecast.updated_at = (OPS.meta && OPS.meta.generated_at) || null;
     forecast.holidays = (OPS.holidays || []).slice(0, 10).map((h) => ({
@@ -490,6 +632,33 @@ function buildCompact(ctx, ver, sourceLabel) {
         precip: d.precip || 0,
       })),
     }));
+    forecast.recs = (OPS.recs || [])
+      .slice()
+      .sort((a, b) => (b.priority_score || 0) - (a.priority_score || 0))
+      .slice(0, 10)
+      .map((r) => ({
+        kind: r.kind || "ops",
+        date: r.date || "",
+        days_until: r.days_until != null ? r.days_until : null,
+        title: r.title || "",
+        priority: r.priority || "中",
+        priority_score: r.priority_score || 0,
+        actions: (r.actions || []).slice(0, 4),
+        evidence: (r.evidence || []).slice(0, 4),
+      }));
+    const sRecs = {};
+    for (const sr of (OPS.store_recs || [])) {
+      if (!sr || !sr.store) continue;
+      sRecs[sr.store] = {
+        flags: sr.flags || [],
+        priority: sr.priority || "中",
+        priority_score: sr.priority_score || 0,
+        title: sr.title || "",
+        actions: (sr.actions || []).slice(0, 4),
+        evidence: (sr.evidence || []).slice(0, 3),
+      };
+    }
+    forecast.store_recs = sRecs;
   }
 
   // 今日实时快照（realtime_data.js，保留独立实时口径，京东无全量营业额留 null 不估算）
@@ -548,7 +717,7 @@ function buildCompact(ctx, ver, sourceLabel) {
 
   return {
     meta: {
-      schema: "xdb-online-v4",
+      schema: "xdb-online-v5",
       version: ver,
       updated_at: D.meta.updated_at,
       realtime_at: realtime ? realtime.generatedAt : null,
