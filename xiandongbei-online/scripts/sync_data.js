@@ -39,6 +39,7 @@ const RAW_FILES = [
   "subsidy.js",
   "ops.js",
   "cross_channel.js",
+  "realtime_data.js",
 ];
 
 // data.js 40 列偏移
@@ -125,7 +126,7 @@ function fetchFromUrl() {
   for (const f of RAW_FILES) {
     try {
       execFileSync("curl", [
-        "-sS", "-m", "60", "-b", cookieFile, "-o", path.join(RAW_DIR, f),
+        "-fsS", "-m", "60", "-b", cookieFile, "-o", path.join(RAW_DIR, f),
         `${BASE_URL}/${f}?v=${ver}`,
       ]);
     } catch (e) {
@@ -491,6 +492,58 @@ function buildCompact(ctx, ver, sourceLabel) {
     }));
   }
 
+  // 今日实时快照（realtime_data.js，保留独立实时口径，京东无全量营业额留 null 不估算）
+  const RT = ctx.__REALTIME_DATA__ || null;
+  let realtime = null;
+  if (RT && RT.generatedAt) {
+    const normRtStore = (s) => ({
+      name: s.name || "",
+      city: s.city && s.city !== "—" ? normCity(s.city) : "—",
+      shopId: s.shopId != null ? String(s.shopId) : "",
+      income: r2(s.income),
+      validOrders: s.validOrders != null ? Math.round(s.validOrders) : null,
+      score: s.score != null ? r2(s.score) : null,
+      exposureUv: s.exposureUv != null ? Math.round(s.exposureUv) : null,
+    });
+    const mt = RT.meituan || null;
+    const tb = RT.tb || null;
+    const jd = RT.jd || null;
+    realtime = {
+      generatedAt: RT.generatedAt,
+      sources: Array.isArray(RT.sources) ? RT.sources : [],
+      summary: RT.summary || null,
+      meituan: mt ? {
+        status: mt.status || "ok",
+        realtime: mt.realtime || null,
+        yesterday: mt.yesterday || null,
+        traffic: mt.traffic || null,
+        topStoresLabel: mt.topStoresLabel || "",
+        topStoresByIncome: (mt.topStoresByIncome || []).map(normRtStore),
+      } : null,
+      tb: tb ? {
+        status: tb.status || "ok",
+        orders: tb.orders || null,
+        traffic: tb.traffic || null,
+        topStoresLabel: tb.topStoresLabel || "",
+        topStoresByIncome: (tb.topStoresByIncome || []).map(normRtStore),
+        note: tb.note || "",
+      } : null,
+      jd: jd ? {
+        status: jd.status || "ok",
+        orgName: jd.orgName || "",
+        stores: jd.stores || null,
+        realtime: jd.realtime ? Object.assign({}, jd.realtime, {
+          turnover: jd.realtime.turnover != null && isFinite(jd.realtime.turnover) ? r2(jd.realtime.turnover) : null,
+        }) : null,
+        orders: jd.orders || null,
+        traffic: jd.traffic || null,
+        topStoresLabel: jd.topStoresLabel || "",
+        topStoresByIncome: (jd.topStoresByIncome || []).map(normRtStore),
+        note: jd.note || "",
+      } : null,
+    };
+  }
+
   const decM = profit.months.find((m) => m.key === "2026-12");
 
   return {
@@ -498,6 +551,7 @@ function buildCompact(ctx, ver, sourceLabel) {
       schema: "xdb-online-v4",
       version: ver,
       updated_at: D.meta.updated_at,
+      realtime_at: realtime ? realtime.generatedAt : null,
       date_min: DATES[0],
       date_max: DATES[DATES.length - 1],
       days: DATES.length,
@@ -519,6 +573,7 @@ function buildCompact(ctx, ver, sourceLabel) {
     profit,
     deep,
     forecast,
+    realtime,
     quality: {
       built_at: new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC",
       raw_city_count: RAW_CITY_SET.size,
@@ -562,7 +617,7 @@ function main() {
   const outJson = path.join(DATA_DIR, "latest.json");
   const jsonText = JSON.stringify(payload);
   fs.writeFileSync(outJson, jsonText, "utf8");
-  console.log(`[OK-V4] 写入 ${outJson} (${(Buffer.byteLength(jsonText, "utf8") / 1024).toFixed(1)} KB) | ${payload.meta.date_min} ~ ${payload.meta.date_max} (${payload.meta.days}天, ${payload.meta.stores_count}店)`);
+  console.log(`[OK-V4] 写入 ${outJson} (${(Buffer.byteLength(jsonText, "utf8") / 1024).toFixed(1)} KB) | ${payload.meta.date_min} ~ ${payload.meta.date_max} (${payload.meta.days}天, ${payload.meta.stores_count}店)${payload.meta.realtime_at ? ` | 实时: ${payload.meta.realtime_at}` : ""}`);
 
   if (outHtml && fs.existsSync(outHtml)) {
     const html = fs.readFileSync(outHtml, "utf8");
