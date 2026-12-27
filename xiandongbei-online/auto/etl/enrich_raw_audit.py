@@ -142,11 +142,17 @@ def build_normalizer(canon_names: List[str], master: Dict[str, Any], map_csv: Pa
                     alias_map[raw.replace("（", "(").replace("）", ")")] = std
                     alias_map[raw.replace("(", "（").replace(")", "）")] = std
 
-    # Explicit known cross-system aliases
+    # Explicit known cross-system aliases (follow canonical names from latest.json!)
     extra = {
-        "鲜东北饺子馆（常州邹区店）": "鲜东北饺子馆(常州邹区店)",
-        "鲜东北饺子馆(常州邹区店)": "鲜东北饺子馆(常州邹区店)",
-        "常州邹区": "鲜东北饺子馆(常州邹区店)",
+        "鲜东北饺子馆（常州邹区店）": "常州邹区",
+        "鲜东北饺子馆(常州邹区店)": "常州邹区",
+        "常州邹区": "常州邹区",
+        "安徽芜湖": "-安徽芜湖",
+        "鲜东北饺子馆(安徽芜湖店)": "-安徽芜湖",
+        "鲜东北饺子馆（安徽芜湖店）": "-安徽芜湖",
+        "平江万达": "苏州平江万达",
+        "鲜东北饺子馆(平江万达店)": "苏州平江万达",
+        "鲜东北饺子馆（平江万达店）": "苏州平江万达",
         "静安": "馆 静安",
         "鲜东北饺子馆（静安店）": "馆 静安",
         "鲜东北饺子馆(静安店)": "馆 静安",
