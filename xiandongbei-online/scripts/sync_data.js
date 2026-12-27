@@ -40,6 +40,7 @@ const RAW_FILES = [
   "ops.js",
   "cross_channel.js",
   "realtime_data.js",
+  "targets.js",
 ];
 
 // data.js 40 列偏移
@@ -116,20 +117,55 @@ function fetchFromUrl() {
   fs.mkdirSync(RAW_DIR, { recursive: true });
   const cookieFile = path.join(RAW_DIR, ".cookies.txt");
   console.log(`[SYNC-V4] 正在拉取线上资源: ${BASE_URL}`);
-  execFileSync("curl", [
-    "-sS", "-m", "25", "-c", cookieFile, "-o", path.join(RAW_DIR, "index.html"),
-    `${BASE_URL}/?sharecode=${encodeURIComponent(SHARECODE)}`,
-  ]);
-  const html = fs.readFileSync(path.join(RAW_DIR, "index.html"), "utf8");
+  const u = new URL(BASE_URL);
+  const host = u.hostname;
+  const port = u.port || (u.protocol === "https:" ? "443" : "80");
+  let ips = [];
+  try {
+    const out = execFileSync(
+      process.execPath,
+      ["-e", "require('dns').resolve4(process.argv[1],(e,a)=>console.log((a||[]).join('\\n')))", host],
+      { encoding: "utf8", timeout: 8000 }
+    );
+    ips = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  } catch (_) {}
+  const candidates = [...new Set(ips)].map((ip) => ({
+    label: ip,
+    args: ["--resolve", `${host}:${port}:${ip}`],
+  }));
+  candidates.push({ label: "default-dns", args: [] });
+
+  const indexUrl = `${BASE_URL}/?sharecode=${encodeURIComponent(SHARECODE)}`;
+  const indexPath = path.join(RAW_DIR, "index.html");
+  let activeResolveArgs = null;
+  let lastErr = null;
+  for (const cand of candidates) {
+    try {
+      execFileSync("curl", [
+        "-fsS", "-m", "15", ...cand.args, "-c", cookieFile, "-o", indexPath, indexUrl,
+      ]);
+      activeResolveArgs = cand.args;
+      console.log(`[SYNC-V4] 已连通节点: ${cand.label}`);
+      break;
+    } catch (e) {
+      lastErr = e;
+      console.warn(`[SYNC-V4] 节点 ${cand.label} 连接失败，尝试下一节点...`);
+    }
+  }
+  if (!activeResolveArgs) throw lastErr || new Error(`无法连接 ${BASE_URL}`);
+
+  const html = fs.readFileSync(indexPath, "utf8");
   const m = html.match(/\?v=(\d{10,})/);
   const ver = m ? m[1] : String(Date.now());
   for (const f of RAW_FILES) {
     try {
       execFileSync("curl", [
-        "-fsS", "-m", "60", "-b", cookieFile, "-o", path.join(RAW_DIR, f),
+        "-fsS", "-m", "60", "--retry", "2", "--retry-delay", "2",
+        ...activeResolveArgs, "-b", cookieFile, "-o", path.join(RAW_DIR, f),
         `${BASE_URL}/${f}?v=${ver}`,
       ]);
     } catch (e) {
+      if (f === "data.js") throw e;
       console.warn(`[SYNC-V4] 可选模块 ${f} 拉取失败，已跳过:`, e.message);
     }
   }
@@ -180,6 +216,12 @@ function buildCompact(ctx, ver, sourceLabel) {
   const dpExtMap = new Map();
   // 每店食品安全负反馈率与评分摘要（用于门店 360 体检）
   const storeExpMap = new Map();
+  // 每店生命周期（新店跟进：首单日、开业天数、活跃天数、已上线平台、近7天活跃平台）
+  const r7Start = Math.max(0, DATES.length - 7);
+  const lcMap = STORES.map(() => ({
+    first_di: null, last_di: null, activeSet: new Set(),
+    platsLive: new Set(), r7Plats: new Set(),
+  }));
 
   for (const r of D.rows) {
     const di = r[0], si = r[1], pi = r[2], platName = PLATS[pi];
@@ -206,6 +248,15 @@ function buildCompact(ctx, ver, sourceLabel) {
     }
     rows.push([di, si, pi, net, gmv, paid, ord, ref, exp, vis, newc, repc, repRate, score]);
     dayTotals.set(di, (dayTotals.get(di) || 0) + net);
+
+    if ((ord > 0 || net > 0) && lcMap[si]) {
+      const lc = lcMap[si];
+      if (lc.first_di === null || di < lc.first_di) lc.first_di = di;
+      if (lc.last_di === null || di > lc.last_di) lc.last_di = di;
+      lc.activeSet.add(di);
+      lc.platsLive.add(pi);
+      if (di >= r7Start) lc.r7Plats.add(pi);
+    }
 
     // 扩展聚合：日 × 平台
     const key = di * 10 + pi;
@@ -241,6 +292,29 @@ function buildCompact(ctx, ver, sourceLabel) {
       if (r[C.tb_bad_rate_30] != null) { se.badSum += r[C.tb_bad_rate_30]; se.badN++; }
     }
   }
+
+  // 计算每店首周日均实收并回填 STORES 生命周期字段
+  const f7Net = new Array(STORES.length).fill(0);
+  const f7Days = STORES.map(() => new Set());
+  for (const r of rows) {
+    const di = r[0], si = r[1], net = r[3] || 0, ord = r[6] || 0;
+    const lc = lcMap[si];
+    if (!lc || lc.first_di === null) continue;
+    if (di >= lc.first_di && di <= lc.first_di + 6 && (ord > 0 || net > 0)) {
+      f7Net[si] += net;
+      f7Days[si].add(di);
+    }
+  }
+  STORES.forEach((st, si) => {
+    const lc = lcMap[si];
+    st.first_date = lc.first_di !== null ? DATES[lc.first_di] : null;
+    st.last_date = lc.last_di !== null ? DATES[lc.last_di] : null;
+    st.age_days = lc.first_di !== null ? DATES.length - lc.first_di : 0;
+    st.active_days = lc.activeSet.size;
+    st.plats_live = [...lc.platsLive].sort((a, b) => a - b);
+    st.recent7_plats = [...lc.r7Plats].sort((a, b) => a - b);
+    st.first7_avg = f7Days[si].size > 0 ? r2(f7Net[si] / f7Days[si].size) : null;
+  });
 
   // 紧凑数组：[di, pi, comm, sub, expNew, visNew, expOld, visOld, newc, repc, [avgOrNull...17], [cnt...17]]
   // 为减小体积，只存 sum 和 n 的稀疏对象，或只存有值的日×平台
@@ -594,6 +668,9 @@ function buildCompact(ctx, ver, sourceLabel) {
 
   // 8 个细分子渠道补贴汇总（来自 subsidy.js）
   const SB = ctx.__SUBSIDY__;
+  const STORE_ALIAS = { "常州邹区": "鲜东北饺子馆(常州邹区店)", "静安": "馆 静安" };
+  const canonStore = (nm) => STORE_ALIAS[nm] || nm;
+  const subByStorePort = new Map();
   if (SB && SB.chs && SB.cube) {
     const aggCh = SB.chs.map((c) => ({ plat: c.plat, ch: c.ch, orders: 0, act: 0, mer: 0, platSub: 0, rev: 0 }));
     for (const r of SB.cube) {
@@ -601,6 +678,13 @@ function buildCompact(ctx, ver, sourceLabel) {
       const b = aggCh[r[2]];
       if (!b) continue;
       b.orders += r[3] || 0; b.act += r[4] || 0; b.mer += r[5] || 0; b.platSub += r[6] || 0; b.rev += r[7] || 0;
+      const rawSt = SB.stores && SB.stores[r[1]];
+      if (rawSt) {
+        const key = `${canonStore(rawSt)}||${b.plat}|${b.ch}`;
+        const spb = subByStorePort.get(key) || { act: 0, mer: 0, platSub: 0 };
+        spb.act += r[4] || 0; spb.mer += r[5] || 0; spb.platSub += r[6] || 0;
+        subByStorePort.set(key, spb);
+      }
     }
     deep.subsidy_by_ch = aggCh.map((b) => ({
       plat: b.plat, ch: b.ch, orders: b.orders,
@@ -608,6 +692,48 @@ function buildCompact(ctx, ver, sourceLabel) {
       merShare: b.act > 0 ? r2(b.mer / b.act * 100) : null,
       platRate: b.rev > 0 ? r2(b.platSub / b.rev * 100) : null,
     }));
+  }
+
+  // 单店 × 8 端口穿透明细（L4 -> L5 -> L6）
+  deep.store_ports = {};
+  if (CC && CC.chs && Array.isArray(CC.stores) && Array.isArray(CC.cube)) {
+    const spMap = new Map();
+    for (const r of CC.cube) {
+      const si = r[1], ci = r[2], ord = +r[3] || 0, rev = +r[4] || 0, cogs = +r[5] || 0;
+      const chObj = CC.chs[ci];
+      const rawSt = CC.stores[si];
+      if (!chObj || !rawSt) continue;
+      const stName = canonStore(rawSt);
+      let ports = spMap.get(stName);
+      if (!ports) { ports = new Map(); spMap.set(stName, ports); }
+      let p = ports.get(ci);
+      if (!p) { p = { ci, plat: chObj.plat, ch: chObj.ch, ord: 0, rev: 0, cogs: 0 }; ports.set(ci, p); }
+      p.ord += ord; p.rev += rev; p.cogs += cogs;
+    }
+    for (const [stName, ports] of spMap.entries()) {
+      const arr = [];
+      for (const p of ports.values()) {
+        if (p.ord <= 0 && p.rev <= 0) continue;
+        const gross = p.rev - p.cogs;
+        const sbEntry = subByStorePort.get(`${stName}||${p.plat}|${p.ch}`) || null;
+        arr.push({
+          ci: p.ci,
+          plat: p.plat,
+          ch: p.ch,
+          ord: Math.round(p.ord),
+          rev: r2(p.rev),
+          cogs: r2(p.cogs),
+          gross: r2(gross),
+          gmPct: p.rev > 0 ? r2((gross / p.rev) * 100) : null,
+          unitGross: p.ord > 0 ? r2(gross / p.ord) : null,
+          merSub: sbEntry ? r2(sbEntry.mer) : null,
+          platSub: sbEntry ? r2(sbEntry.platSub) : null,
+          merShare: sbEntry && sbEntry.act > 0 ? r2((sbEntry.mer / sbEntry.act) * 100) : null,
+        });
+      }
+      arr.sort((a, b) => b.rev - a.rev);
+      if (arr.length) deep.store_ports[stName] = arr;
+    }
   }
 
   // 运营前瞻：节假日/饺子节点 + 14 城未来 7 天天气 + 优先级行动剧本与单店处方
@@ -714,13 +840,16 @@ function buildCompact(ctx, ver, sourceLabel) {
   }
 
   const decM = profit.months.find((m) => m.key === "2026-12");
+  const TGT = ctx.__DASHBOARD_TARGETS__ || null;
+  const storeDailyTarget = TGT && Number(TGT.storeDailyNet) > 0 ? Number(TGT.storeDailyNet) : 3600;
 
   return {
     meta: {
-      schema: "xdb-online-v5",
+      schema: "xdb-online-v6",
       version: ver,
       updated_at: D.meta.updated_at,
       realtime_at: realtime ? realtime.generatedAt : null,
+      store_daily_target: storeDailyTarget,
       date_min: DATES[0],
       date_max: DATES[DATES.length - 1],
       days: DATES.length,
