@@ -181,6 +181,22 @@ def build_normalizer(canon_names: List[str], master: Dict[str, Any], map_csv: Pa
         "鲜东北饺子馆(上海松江环城店)": "松江环城路",
         "鲜东北饺子馆（松江环城路店）": "松江环城路",
         "鲜东北饺子馆(松江环城路店)": "松江环城路",
+        "震美路": "无锡滨湖",
+        "震美路店": "无锡滨湖",
+        "鲜东北饺子馆(震美路店)": "无锡滨湖",
+        "鲜东北饺子馆（震美路店）": "无锡滨湖",
+        "滨湖": "无锡滨湖",
+        "滨湖店": "无锡滨湖",
+        "鲜东北饺子馆(滨湖店)": "无锡滨湖",
+        "鲜东北饺子馆（滨湖店）": "无锡滨湖",
+        "长兴路": "馆 静安",
+        "长兴路店": "馆 静安",
+        "鲜东北饺子馆(长兴路店)": "馆 静安",
+        "鲜东北饺子馆（长兴路店）": "馆 静安",
+        "红油馄饨·烧粉·贵阳花溪": "贵阳花溪",
+        "红油馄饨·烧粉·贵阳花溪店": "贵阳花溪",
+        "鲜东北饺子馆(红油馄饨·烧粉·贵阳花溪店)": "贵阳花溪",
+        "鲜东北饺子馆（红油馄饨·烧粉·贵阳花溪店）": "贵阳花溪",
     }
     alias_map.update(extra)
 
@@ -509,13 +525,25 @@ def build_hidden_fees(main_dir: Path, dl_dir: Path, normalize, stores_count: int
         {"name": "赔付扣款", "cnt": tb_summary.get("赔付扣款", (0, 0))[0], "amt": r2(tb_comp)},
     ]
 
-    # 3. JD Settlement Cache (保险单: 食安险 / 准时保+)
+    # 3. JD Settlement Cache (保险单: 食安险 / 准时保+) — 动态读取最新 202612XX 账期全部分片
     jd_ins_items = []
     jd_ins = 0.0
-    jd_sc_path = main_dir / r"data\_jd_settle_cache_91521970_对账单下载_20261225_全部_8762264_8762265_0.csv"
-    if jd_sc_path.exists():
-        sources_used += 1
-        jd_sc = pd.read_csv(jd_sc_path, usecols=["订单类型", "订单二级类型", "应结金额"], low_memory=False)
+    jd_period = "2026-12-01 ~ 2026-12-25"
+    jd_cands = sorted(glob.glob(str(main_dir / r"data\_jd_settle_cache_91521970_对账单下载_202612*_全部_*.csv")))
+    if jd_cands:
+        # 挑最新账期日（YYYYMMDD）与对应任务号的全部分片
+        def _jd_key(fp_s: str):
+            bn = os.path.basename(fp_s)
+            m = re.search(r"_(\d{8})_全部_(\d+)", bn)
+            return (m.group(1), int(m.group(2))) if m else ("00000000", 0)
+        best_dt, best_tid = max(_jd_key(p) for p in jd_cands)
+        jd_files = [Path(p) for p in jd_cands if _jd_key(p) == (best_dt, best_tid)]
+        jd_period = f"2026-12-01 ~ {best_dt[:4]}-{best_dt[4:6]}-{best_dt[6:8]}"
+        jd_dfs = []
+        for jf in jd_files:
+            sources_used += 1
+            jd_dfs.append(pd.read_csv(jf, usecols=["订单类型", "订单二级类型", "应结金额"], low_memory=False))
+        jd_sc = pd.concat(jd_dfs, ignore_index=True)
         jd_sc["amt"] = pd.to_numeric(jd_sc["应结金额"], errors="coerce")
         ins_df = jd_sc[jd_sc["订单类型"] == "保险单"]
         for sub_type, grp in ins_df.groupby("订单二级类型"):
@@ -550,7 +578,7 @@ def build_hidden_fees(main_dir: Path, dl_dir: Path, normalize, stores_count: int
                 "total": r2(tb_ins + tb_promo + tb_pen), "top_items": tb_top,
             },
             {
-                "plat": "京东外卖", "period": "2026-12-01 ~ 2026-12-25",
+                "plat": "京东外卖", "period": jd_period,
                 "insurance": r2(jd_ins), "bill_promo": None, "penalties": None,
                 "total": r2(jd_ins), "top_items": jd_ins_items,
             },
