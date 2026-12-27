@@ -464,9 +464,13 @@ function buildCompact(ctx, ver, sourceLabel) {
     }
   }
 
-  // 推广占比（合并跨平台重复门店 ID）
+  // 推广占比（合并跨平台重复门店 ID，已纳入美团 / 淘宝 / 京东三平台）
   const PS = ctx.__PROMO_SHARE__;
-  let promo = { available: false, daily: [], stores: [], raw_store_entries: 0, dedup_stores: 0, raw_id_count: 0 };
+  let promo = {
+    available: false, jd_available: false, daily: [], stores: [],
+    totals: { mtS: 0, mtN: 0, tbS: 0, tbN: 0, jdS: 0, jdN: 0, spend: 0, net: 0, ratio: null },
+    raw_store_entries: 0, dedup_stores: 0, raw_id_count: 0,
+  };
   if (PS && PS.cube) {
     const psPlats = PS.meta.plats || [];
     const nameMap = {}, dedupSet = new Set();
@@ -479,29 +483,41 @@ function buildCompact(ctx, ver, sourceLabel) {
       dedupSet.add(nameMap[s.id]);
     }
     const dayMap = new Map(), stMap = new Map();
+    let totMtS = 0, totMtN = 0, totTbS = 0, totTbN = 0, totJdS = 0, totJdN = 0;
     for (const r of PS.cube) {
       const p = psPlats[r[2]];
-      if (p !== "美团外卖" && p !== "淘宝闪购") continue;
+      if (p !== "美团外卖" && p !== "淘宝闪购" && p !== "京东外卖") continue;
       const d = r[0], sid = r[1], spend = +r[3] || 0, net = +r[4] || 0, ord = +r[5] || 0;
-      const dm = dayMap.get(d) || { date: d, mtS: 0, mtN: 0, tbS: 0, tbN: 0 };
-      if (p === "美团外卖") { dm.mtS += spend; dm.mtN += net; } else { dm.tbS += spend; dm.tbN += net; }
-      dayMap.set(d, dm);
+      const dm = dayMap.get(d) || { date: d, mtS: 0, mtN: 0, tbS: 0, tbN: 0, jdS: 0, jdN: 0 };
       const sname = nameMap[sid] || sid;
-      const sm = stMap.get(sname) || { name: sname, spend: 0, net: 0, ord: 0, mtS: 0, tbS: 0 };
+      const sm = stMap.get(sname) || { name: sname, spend: 0, net: 0, ord: 0, mtS: 0, tbS: 0, jdS: 0 };
+      if (p === "美团外卖") { dm.mtS += spend; dm.mtN += net; sm.mtS += spend; totMtS += spend; totMtN += net; }
+      else if (p === "淘宝闪购") { dm.tbS += spend; dm.tbN += net; sm.tbS += spend; totTbS += spend; totTbN += net; }
+      else { dm.jdS += spend; dm.jdN += net; sm.jdS += spend; totJdS += spend; totJdN += net; }
+      dayMap.set(d, dm);
       sm.spend += spend; sm.net += net; sm.ord += ord;
-      if (p === "美团外卖") sm.mtS += spend; else sm.tbS += spend;
       stMap.set(sname, sm);
     }
+    const totSpend = totMtS + totTbS + totJdS;
+    const totNet = totMtN + totTbN + totJdN;
     promo = {
       available: true,
-      jd_available: false,
+      jd_available: totJdS > 0,
       raw_store_entries: (PS.stores || []).length,
       dedup_stores: dedupSet.size,
       raw_id_count: rawIdCount,
-      daily: [...dayMap.values()].sort((a, b) => a.date.localeCompare(b.date)).map((x) => [x.date, r2(x.mtS), r2(x.mtN), r2(x.tbS), r2(x.tbN)]),
+      totals: {
+        mtS: r2(totMtS), mtN: r2(totMtN),
+        tbS: r2(totTbS), tbN: r2(totTbN),
+        jdS: r2(totJdS), jdN: r2(totJdN),
+        spend: r2(totSpend), net: r2(totNet),
+        ratio: totNet > 0 ? r4(totSpend / totNet) : null,
+      },
+      daily: [...dayMap.values()].sort((a, b) => a.date.localeCompare(b.date)).map((x) => [x.date, r2(x.mtS), r2(x.mtN), r2(x.tbS), r2(x.tbN), r2(x.jdS), r2(x.jdN)]),
       stores: [...stMap.values()].map((x) => ({
         name: x.name, spend: r2(x.spend), net: r2(x.net), ord: x.ord,
-        mtS: r2(x.mtS), tbS: r2(x.tbS), ratio: x.net > 0 ? r4(x.spend / x.net) : null,
+        mtS: r2(x.mtS), tbS: r2(x.tbS), jdS: r2(x.jdS),
+        ratio: x.net > 0 ? r4(x.spend / x.net) : null,
       })).sort((a, b) => b.spend - a.spend),
     };
   }

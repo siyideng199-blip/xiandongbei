@@ -1,0 +1,9 @@
+raw_cache/
+sync.log
+.DS_Store
+auto/.env.local
+auto/config.json
+auto/**/*.log
+auto/daily-*
+auto/_dry_run/
+auto/**/__pycache__/

@@ -1,0 +1,26 @@
+{
+  "egoApplicationDir": "C:/Program Files/Citro Labs/ego lite/Application",
+  "egoExeOverride": "",
+  "workRootDir": "C:/Users/32759/ego",
+  "browserDownloadDir": "",
+  "costCardXlsxPath": "",
+  "githubOwner": "siyideng199-blip",
+  "githubRepo": "xiandongbei",
+  "githubBranch": "main",
+  "scheduleTime": "09:30",
+  "maxOrderSpanDays": 15,
+  "meituanFinancePollMinutes": 15,
+  "defaultPollSeconds": 240,
+  "stepTimeoutMinutes": 20,
+  "stepsEnabled": {
+    "01_meituan_daily": true,
+    "02_meituan_finance": true,
+    "03_meituan_orders": true,
+    "04_taobao_daily": true,
+    "05_taobao_orders_bill": true,
+    "06_taobao_promo": true,
+    "07_jd_daily_orders": true,
+    "08_jd_settlement": true,
+    "09_jd_promo_jzt": true
+  }
+}
