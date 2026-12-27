@@ -246,6 +246,20 @@ async function main() {
     try {
       execFileSync(py, pyArgs, { stdio: "inherit" });
       if (fs.existsSync(summaryPath)) etlSummary = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
+      try {
+        console.log("\n[ETL] 正在生成 V6.5 深度经营分析预计算节点...");
+        execFileSync(
+          process.execPath,
+          [
+            path.join(__dirname, "etl", "build_deep_analytics.mjs"),
+            "--json", path.join(ONLINE_DIR, "data", "latest.json"),
+            "--html", path.join(ONLINE_DIR, "index.html"),
+          ],
+          { stdio: "inherit" }
+        );
+      } catch (de) {
+        console.warn("[ETL][WARN] 深度分析预计算失败（不阻塞发布）:", de.message);
+      }
     } catch (e) {
       etlSummary = { ok: false, error: e.message };
       console.error("[ETL][ERR]", e.message);
