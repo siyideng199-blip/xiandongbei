@@ -214,9 +214,9 @@
     .kpi-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
     .kpi-label { font-size: 12px; font-weight: 500; color: var(--ink-2); min-width: 0; }
     .kpi-help { width: 17px; height: 17px; border-radius: 50%; font-size: 11px; color: var(--ink-3); border: 1px solid var(--border); background: var(--surface-2); display: inline-flex; align-items: center; justify-content: center; cursor: help; flex-shrink: 0; }
-    .kpi-mid { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; min-width: 0; }
-    .kpi-val { font-size: 23px; font-weight: 750; letter-spacing: -0.028em; line-height: 1.12; min-width: 0; }
-    .kpi-spark { width: 78px; height: 26px; flex-shrink: 0; }
+    .kpi-mid { display: flex; flex-direction: column; align-items: stretch; gap: 6px; min-width: 0; }
+    .kpi-val { font-size: 21px; font-weight: 750; letter-spacing: -0.025em; line-height: 1.16; min-width: 0; overflow-wrap: anywhere; }
+    .kpi-spark { width: 100%; height: 22px; display: block; flex-shrink: 0; }
     .kpi-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 3px 8px; font-size: 12px; line-height: 1.4; min-width: 0; }
     .kpi-sub { color: var(--ink-3); word-break: break-word; line-height: 1.4; min-width: 0; }
     .delta-up { color: var(--ok); font-weight: 600; white-space: nowrap; }
@@ -325,7 +325,7 @@
       .g-2, .g-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
       .g-2.stack-sm, .g-4.stack-sm { grid-template-columns: 1fr; }
       .kpi { padding: 11px 11px; }
-      .kpi-val { font-size: 19px; }
+      .kpi-val { font-size: 16px; }
       .kpi-spark { display: none; }
       .filter-bar { display: none; }
       .filter-bar.mobile-open { display: block; }
@@ -921,22 +921,21 @@
         return `${sep}<button type="button" ${it.action}>${esc(it.label)}</button>`;
       }).join("")}</nav>`;
     }
-    function sparkSvg(vals, color, w = 78, h = 26) {
+    function sparkSvg(vals, color, w = 180, h = 24) {
       if (!vals || vals.length < 2) return "";
       const mx = Math.max(...vals), mn = Math.min(...vals), span = (mx - mn) || 1;
       const pts = vals.map((v, i) => [2 + (i / (vals.length - 1)) * (w - 4), h - 3 - ((v - mn) / span) * (h - 6)]);
       const d = pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" ");
       const last = pts[pts.length - 1];
-      return `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" class="kpi-spark" aria-hidden="true">
+      return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" class="kpi-spark" aria-hidden="true">
         <path d="${d} L${last[0].toFixed(1)} ${h} L${pts[0][0].toFixed(1)} ${h} Z" fill="${color}" fill-opacity="0.11"/>
-        <path d="${d}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-        <circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.2" fill="${color}"/>
+        <path d="${d}" fill="none" stroke="${color}" stroke-width="1.8" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>`;
     }
     function kpiCard(label, val, badge, sub, tip, sparkVals, sparkColor) {
       return `<div class="kpi">
         <div class="kpi-top"><span class="kpi-label truncate">${esc(label)}</span>${tip ? `<span class="kpi-help" title="${esc(tip)}">?</span>` : ""}</div>
-        <div class="kpi-mid"><div class="kpi-val truncate">${esc(val)}</div>${sparkVals && sparkVals.length >= 2 ? sparkSvg(sparkVals, sparkColor || cssVar("--c1", "#1C6E7D")) : ""}</div>
+        <div class="kpi-mid"><div class="kpi-val">${esc(val)}</div>${sparkVals && sparkVals.length >= 2 ? sparkSvg(sparkVals, sparkColor || cssVar("--c1", "#1C6E7D")) : ""}</div>
         <div class="kpi-foot">${badge || ""}<span class="kpi-sub">${esc(sub || "")}</span></div>
       </div>`;
     }
@@ -1693,7 +1692,7 @@
         { sev: (RAW.profit && RAW.profit.unmatched_count) ? "b-warn" : "b-ok", t: "商品未匹配成本卡", v: `${(RAW.profit && RAW.profit.unmatched_count) || 0} 条`, d: "这些商品卖出后暂未计入食材成本（可在下方展开明细排查补卡）。" },
         { sev: q.fixed_suspicious_stores ? "b-warn" : "b-ok", t: "固定成本疑偏低门店", v: `${q.fixed_suspicious_stores || 0} 家`, d: "月固定成本 ≤ ¥5,000，已打标「疑」，避免误判为高盈利门店。" },
         { sev: "b-warn", t: "京东字段缺失边界", v: "3 项缺失", d: `缺退单列（${nf(q.jd_refund_missing_rows)} 行已排除退单率计算）、缺推广费源、首页缺全量今日营业额（留空 —）。` },
-        { sev: q.mt_product_missing_days ? "b-warn" : "b-ok", t: "美团商品缺失 & 推广未映射", v: `缺 ${q.mt_product_missing_days || 0} 天 / ${q.promo_unmapped_ids || 0} ID`, d: `美团缺失商品日：${(q.mt_product_missing_dates || []).slice(0, 6).join("、")}；城市名已自动归一化 ${q.raw_city_count || 17} → ${q.normalized_city_count || 11} 城。` },
+        { sev: q.mt_product_missing_days ? "b-warn" : "b-ok", t: "美团商品缺失 & 推广未映射", v: `缺 ${q.mt_product_missing_days || 0} 天 / ${q.promo_unmapped_ids || 0} ID`, d: `美团缺失商品日：${(() => { const arr = q.mt_product_missing_dates || []; return arr.length > 6 ? `${arr.slice(0, 6).join("、")} 等共 ${arr.length} 天（末日 ${arr[arr.length - 1]}）` : (arr.join("、") || "无"); })()}；城市名已自动归一化 ${q.raw_city_count || 17} → ${q.normalized_city_count || 11} 城。` },
       ];
 
       const storeCardList = (title, badgeCls, arr, descFn) => `<div class="card">
@@ -1714,13 +1713,13 @@
           ${kpiCard("严重异常门店 (P0)", `${p0.length} 家`, `<span class="badge ${p0.length ? "b-err" : "b-ok"}">优先处理</span>`, "多维度叠加风险（退单/亏损/下滑）")}
           ${kpiCard("关注异常门店 (P1)", `${p1.length} 家`, `<span class="badge b-warn">持续盯盘</span>`, "单项指标越过预警阈值")}
           ${kpiCard("停业 / 待开业零单", `${inactive.length} 家`, `<span class="badge b-mute">核实状态</span>`, "周期内零订单且零实收")}
-          ${kpiCard("数据与口径异常", `${dataIssues.filter((x) => x.sev !== "b-ok").length} 项`, `<span class="badge b-warn">口径透明</span>`, "缺失与滞后绝不伪造填零")}
+          ${kpiCard("数据与口径异常", `${dataIssues.filter((x) => x.sev !== "b-ok").length} 项`, `<span class="badge b-warn">口径透明</span>`, `共 ${dataIssues.length} 项审计 · 绝不伪造填零`)}
         </div>
 
         <div style="display:flex;gap:8px;align-items:center;">
           <div class="seg">
             <button type="button" data-anomtab="stores" class="${S.anomTab === "stores" ? "on" : ""}">门店异常 (${p0.length + p1.length + inactive.length})</button>
-            <button type="button" data-anomtab="data" class="${S.anomTab === "data" ? "on" : ""}">数据与口径异常 (${dataIssues.length})</button>
+            <button type="button" data-anomtab="data" class="${S.anomTab === "data" ? "on" : ""}">数据与口径审计 (${dataIssues.length})</button>
           </div>
         </div>
 
