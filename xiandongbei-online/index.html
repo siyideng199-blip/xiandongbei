@@ -3462,11 +3462,1981 @@
         if (e.key === "ArrowUp") { e.preventDefault(); S.cmdIdx = (S.cmdIdx - 1 + Math.max(1, S.cmdItems.length)) % Math.max(1, S.cmdItems.length); renderCmdResults(); return; }
         if (e.key === "Enter" && S.cmdItems[S.cmdIdx]) { const it = S.cmdItems[S.cmdIdx]; closeCmd(); it.act(); return; }
       }
-      if (e.key === "Escape") closeSidebar();
+      if (e.key === "Escape") {
+        if (typeof aiState !== "undefined" && aiState.open) { toggleAiPanel(false); return; }
+        closeSidebar();
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "/") {
+        e.preventDefault();
+        if (typeof toggleAiPanel === "function") toggleAiPanel();
+      }
     });
+
+    // ==================== 零依赖导出引擎（CSV / TSV / OOXML XLSX） ====================
+    const XdbExport = (function () {
+      const te = new TextEncoder();
+      const CRC_TABLE = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        CRC_TABLE[i] = c >>> 0;
+      }
+      function crc32(bytes) {
+        let c = 0xFFFFFFFF;
+        for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+        return (c ^ 0xFFFFFFFF) >>> 0;
+      }
+      function u16(dv, o, v) { dv.setUint16(o, v, true); }
+      function u32(dv, o, v) { dv.setUint32(o, v >>> 0, true); }
+      function buildZip(files) {
+        const chunks = [];
+        const central = [];
+        let offset = 0;
+        for (const f of files) {
+          const nameBytes = te.encode(f.name);
+          const dataBytes = typeof f.data === "string" ? te.encode(f.data) : f.data;
+          const crc = crc32(dataBytes);
+          const lh = new Uint8Array(30 + nameBytes.length);
+          const ldv = new DataView(lh.buffer);
+          u32(ldv, 0, 0x04034b50);
+          u16(ldv, 4, 20);
+          u16(ldv, 6, 0x0800);
+          u16(ldv, 8, 0);
+          u16(ldv, 10, 0);
+          u16(ldv, 12, 0x5421);
+          u32(ldv, 14, crc);
+          u32(ldv, 18, dataBytes.length);
+          u32(ldv, 22, dataBytes.length);
+          u16(ldv, 26, nameBytes.length);
+          u16(ldv, 28, 0);
+          lh.set(nameBytes, 30);
+          chunks.push(lh, dataBytes);
+
+          const ch = new Uint8Array(46 + nameBytes.length);
+          const cdv = new DataView(ch.buffer);
+          u32(cdv, 0, 0x02014b50);
+          u16(cdv, 4, 20);
+          u16(cdv, 6, 20);
+          u16(cdv, 8, 0x0800);
+          u16(cdv, 10, 0);
+          u16(cdv, 12, 0);
+          u16(cdv, 14, 0x5421);
+          u32(cdv, 16, crc);
+          u32(cdv, 20, dataBytes.length);
+          u32(cdv, 24, dataBytes.length);
+          u16(cdv, 28, nameBytes.length);
+          u16(cdv, 30, 0);
+          u16(cdv, 32, 0);
+          u16(cdv, 34, 0);
+          u16(cdv, 36, 0);
+          u32(cdv, 38, 0);
+          u32(cdv, 42, offset);
+          ch.set(nameBytes, 46);
+          central.push(ch);
+          offset += lh.length + dataBytes.length;
+        }
+        let cdSize = 0;
+        for (const c of central) { chunks.push(c); cdSize += c.length; }
+        const eocd = new Uint8Array(22);
+        const edv = new DataView(eocd.buffer);
+        u32(edv, 0, 0x06054b50);
+        u16(edv, 4, 0);
+        u16(edv, 6, 0);
+        u16(edv, 8, files.length);
+        u16(edv, 10, files.length);
+        u32(edv, 12, cdSize);
+        u32(edv, 16, offset);
+        u16(edv, 20, 0);
+        chunks.push(eocd);
+
+        let total = 0;
+        for (const ch of chunks) total += ch.length;
+        const out = new Uint8Array(total);
+        let pos = 0;
+        for (const ch of chunks) { out.set(ch, pos); pos += ch.length; }
+        return out;
+      }
+
+      const xmlEsc = (s) => String(s == null ? "" : s)
+        .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "")
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+      const colLetter = (idx) => {
+        let s = "", n = idx + 1;
+        while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); }
+        return s;
+      };
+      const cleanSheetName = (raw, used) => {
+        let base = String(raw || "Sheet").replace(/[\\/*?:\[\]]/g, " ").trim().slice(0, 28) || "Sheet";
+        let name = base, n = 2;
+        while (used.has(name)) { name = base.slice(0, 25) + "_" + (n++); }
+        used.add(name);
+        return name;
+      };
+      const dispWidth = (v) => {
+        const s = String(v == null ? "" : v);
+        let w = 0;
+        for (let i = 0; i < s.length; i++) w += s.charCodeAt(i) > 127 ? 2.05 : 1.05;
+        return w;
+      };
+      function formatCellText(v, fmt, isStore) {
+        if (v == null || v === "") return "";
+        if (isStore) return maskName(String(v));
+        if (typeof v === "number" && isFinite(v)) {
+          if (fmt === "money") return v.toFixed(2);
+          if (fmt === "int") return String(Math.round(v));
+          if (fmt === "pct") return (v * 100).toFixed(2) + "%";
+          if (fmt === "score" || fmt === "dec2") return v.toFixed(2);
+          return String(v);
+        }
+        return String(v);
+      }
+      function safeFile(name, ext) {
+        const cleaned = String(name || "鲜东北导出").replace(/[\\/:*?"<>|\r\n]+/g, "_").trim().slice(0, 80);
+        return cleaned.toLowerCase().endsWith("." + ext) ? cleaned : `${cleaned}.${ext}`;
+      }
+      function triggerDownload(blob, filename) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url; a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1200);
+      }
+
+      function buildCsvString(columns, rows) {
+        const escCsv = (v) => {
+          const s = String(v == null ? "" : v);
+          return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+        };
+        const out = [columns.map((c) => escCsv(c.label)).join(",")];
+        for (const r of rows) {
+          out.push(columns.map((c) => escCsv(formatCellText(r[c.key], c.fmt, c.mask))).join(","));
+        }
+        return "\ufeff" + out.join("\r\n");
+      }
+      function exportCsvRows(filename, columns, rows) {
+        const csv = buildCsvString(columns, rows);
+        const fn = safeFile(filename, "csv");
+        triggerDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), fn);
+        showToast(`已导出 ${fn}（${rows.length} 行）`);
+        return fn;
+      }
+      function copyTsvRows(columns, rows) {
+        const lines = [columns.map((c) => String(c.label || "").replace(/[\t\r\n]+/g, " ")).join("\t")];
+        for (const r of rows) {
+          lines.push(columns.map((c) => formatCellText(r[c.key], c.fmt, c.mask).replace(/[\t\r\n]+/g, " ")).join("\t"));
+        }
+        copyText(lines.join("\n"), `已复制 ${rows.length} 行表格，可直接粘贴到 Excel / 飞书`);
+      }
+
+      function buildXlsxBytes(sheets) {
+        const usedNames = new Set();
+        const normSheets = (sheets || []).map((sh) => ({
+          name: cleanSheetName(sh.name, usedNames),
+          columns: sh.columns || [],
+          rows: sh.rows || [],
+        }));
+        const files = [];
+        const sheetOverrides = normSheets.map((_, i) =>
+          `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+        ).join("");
+        files.push({
+          name: "[Content_Types].xml",
+          data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+            `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+            `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+            `<Default Extension="xml" ContentType="application/xml"/>` +
+            `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
+            `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
+            `${sheetOverrides}</Types>`,
+        });
+        files.push({
+          name: "_rels/.rels",
+          data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+            `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+            `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
+            `</Relationships>`,
+        });
+        const wbSheets = normSheets.map((sh, i) =>
+          `<sheet name="${xmlEsc(sh.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`
+        ).join("");
+        files.push({
+          name: "xl/workbook.xml",
+          data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+            `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+            `<sheets>${wbSheets}</sheets></workbook>`,
+        });
+        const wbRels = normSheets.map((_, i) =>
+          `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`
+        ).join("") +
+          `<Relationship Id="rId${normSheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`;
+        files.push({
+          name: "xl/_rels/workbook.xml.rels",
+          data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+            `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${wbRels}</Relationships>`,
+        });
+        // s=0 常规文本; s=1 表头; s=2 金额 #,##0.00; s=3 整数 #,##0; s=4 百分比 0.0%; s=5 两位小数 0.00
+        files.push({
+          name: "xl/styles.xml",
+          data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+            `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+            `<numFmts count="3">` +
+            `<numFmt numFmtId="164" formatCode="#,##0.00"/>` +
+            `<numFmt numFmtId="165" formatCode="#,##0"/>` +
+            `<numFmt numFmtId="166" formatCode="0.0%"/>` +
+            `</numFmts>` +
+            `<fonts count="2">` +
+            `<font><sz val="10.5"/><color rgb="FF14181F"/><name val="Microsoft YaHei"/></font>` +
+            `<font><b/><sz val="10.5"/><color rgb="FF14181F"/><name val="Microsoft YaHei"/></font>` +
+            `</fonts>` +
+            `<fills count="3">` +
+            `<fill><patternFill patternType="none"/></fill>` +
+            `<fill><patternFill patternType="gray125"/></fill>` +
+            `<fill><patternFill patternType="solid"><fgColor rgb="FFEEECE6"/><bgColor indexed="64"/></patternFill></fill>` +
+            `</fills>` +
+            `<borders count="2">` +
+            `<border><left/><right/><top/><bottom/><diagonal/></border>` +
+            `<border><left/><right/><top/><bottom style="thin"><color rgb="FFD8D4C9"/></bottom><diagonal/></border>` +
+            `</borders>` +
+            `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
+            `<cellXfs count="6">` +
+            `<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>` +
+            `<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"><alignment vertical="center"/></xf>` +
+            `<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>` +
+            `<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>` +
+            `<xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>` +
+            `<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>` +
+            `</cellXfs>` +
+            `<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>` +
+            `</styleSheet>`,
+        });
+
+        normSheets.forEach((sh, si) => {
+          const cols = sh.columns;
+          const widths = cols.map((c) => Math.max(8, Math.min(44, dispWidth(c.label) + 3)));
+          const parts = [];
+          parts.push(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`);
+          parts.push(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`);
+          parts.push(`<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`);
+          const sampleRows = sh.rows.slice(0, 120);
+          for (const r of sampleRows) {
+            cols.forEach((c, ci) => {
+              const txt = formatCellText(r[c.key], c.fmt, c.mask);
+              const w = Math.min(44, dispWidth(txt) + 2.5);
+              if (w > widths[ci]) widths[ci] = w;
+            });
+          }
+          if (cols.length) {
+            parts.push(`<cols>` + widths.map((w, ci) => `<col min="${ci + 1}" max="${ci + 1}" width="${w.toFixed(1)}" customWidth="1"/>`).join("") + `</cols>`);
+          }
+          parts.push(`<sheetData>`);
+          // Header
+          parts.push(`<row r="1" ht="22" customHeight="1">` + cols.map((c, ci) =>
+            `<c r="${colLetter(ci)}1" s="1" t="inlineStr"><is><t xml:space="preserve">${xmlEsc(c.label)}</t></is></c>`
+          ).join("") + `</row>`);
+          // Data rows
+          for (let ri = 0; ri < sh.rows.length; ri++) {
+            const r = sh.rows[ri];
+            const rowNum = ri + 2;
+            const cells = [];
+            for (let ci = 0; ci < cols.length; ci++) {
+              const c = cols[ci];
+              const ref = `${colLetter(ci)}${rowNum}`;
+              const v = r[c.key];
+              if (v == null || v === "") continue;
+              if (c.mask) {
+                cells.push(`<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEsc(maskName(String(v)))}</t></is></c>`);
+              } else if (typeof v === "number" && isFinite(v)) {
+                const sIdx = c.fmt === "money" ? 2 : (c.fmt === "int" ? 3 : (c.fmt === "pct" ? 4 : (c.fmt === "score" || c.fmt === "dec2" ? 5 : 0)));
+                cells.push(`<c r="${ref}"${sIdx ? ` s="${sIdx}"` : ""}><v>${c.fmt === "int" ? Math.round(v) : v}</v></c>`);
+              } else {
+                cells.push(`<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEsc(String(v))}</t></is></c>`);
+              }
+            }
+            parts.push(`<row r="${rowNum}">${cells.join("")}</row>`);
+          }
+          parts.push(`</sheetData>`);
+          if (cols.length && sh.rows.length) {
+            parts.push(`<autoFilter ref="A1:${colLetter(cols.length - 1)}${sh.rows.length + 1}"/>`);
+          }
+          parts.push(`</worksheet>`);
+          files.push({ name: `xl/worksheets/sheet${si + 1}.xml`, data: parts.join("") });
+        });
+
+        return buildZip(files);
+      }
+
+      function exportXlsxSheets(filename, sheets) {
+        const bytes = buildXlsxBytes(sheets);
+        const fn = safeFile(filename, "xlsx");
+        const totalRows = (sheets || []).reduce((s, sh) => s + (sh.rows ? sh.rows.length : 0), 0);
+        triggerDownload(new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), fn);
+        showToast(`已导出 ${fn}（${sheets.length} 个工作表 / ${totalRows} 行）`);
+        return fn;
+      }
+
+      return { buildCsvString, buildXlsxBytes, exportCsvRows, exportXlsxSheets, copyTsvRows, formatCellText };
+    })();
+
+    // ==================== 内嵌式 AI 数据分析引擎 ====================
+    const AI_CFG_KEY = "xdb_v6_ai_cfg";
+    const AI_PRESETS = [
+      { id: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+      { id: "qwen", label: "通义千问", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
+      { id: "doubao", label: "豆包方舟", baseUrl: "https://ark.cn-beijing.volces.com/api/v3", model: "doubao-1-5-pro-32k-250115" },
+      { id: "silicon", label: "硅基流动", baseUrl: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-72B-Instruct" },
+      { id: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+      { id: "custom", label: "自定义", baseUrl: "", model: "" },
+    ];
+    const aiState = {
+      open: false,
+      wide: false,
+      followFilter: true,
+      subPanel: "", // "" | "exports" | "settings"
+      busy: false,
+      abortCtrl: null,
+      history: [],
+      results: new Map(), // id -> result obj for button exports
+      seq: 1,
+      cfg: loadAiCfg(),
+    };
+    function loadAiCfg() {
+      try {
+        const s = JSON.parse(localStorage.getItem(AI_CFG_KEY) || "null");
+        if (s && typeof s === "object") {
+          return {
+            provider: s.provider || "deepseek",
+            baseUrl: String(s.baseUrl || "https://api.deepseek.com/v1").trim(),
+            apiKey: String(s.apiKey || "").trim(),
+            model: String(s.model || "deepseek-chat").trim(),
+          };
+        }
+      } catch (e) {}
+      return { provider: "deepseek", baseUrl: "https://api.deepseek.com/v1", apiKey: "", model: "deepseek-chat" };
+    }
+    function saveAiCfg(cfg) {
+      aiState.cfg = Object.assign({}, aiState.cfg, cfg);
+      try { localStorage.setItem(AI_CFG_KEY, JSON.stringify(aiState.cfg)); } catch (e) {}
+      syncAiModeUi();
+    }
+    function hasLlmKey() { return !!(aiState.cfg.apiKey && aiState.cfg.baseUrl && aiState.cfg.model); }
+
+    const XdbAiEngine = (function () {
+      const STORE_COLS = [
+        { key: "pri", label: "评级" },
+        { key: "name", label: "门店", mask: true },
+        { key: "city", label: "城市" },
+        { key: "owner", label: "负责人" },
+        { key: "age_days", label: "开业天数", fmt: "int" },
+        { key: "active_days", label: "有效天数", fmt: "int" },
+        { key: "net", label: "商家实收(元)", fmt: "money" },
+        { key: "dailyAvg", label: "日均实收(元)", fmt: "money" },
+        { key: "attain", label: "目标达成率", fmt: "pct" },
+        { key: "growth", label: "周期环比", fmt: "pct" },
+        { key: "ord", label: "有效订单", fmt: "int" },
+        { key: "ticket", label: "实收客单(元)", fmt: "money" },
+        { key: "gmv", label: "流水GMV(元)", fmt: "money" },
+        { key: "netRate", label: "实收率", fmt: "pct" },
+        { key: "refund", label: "退单数", fmt: "int" },
+        { key: "refRate", label: "退单率", fmt: "pct" },
+        { key: "exp", label: "曝光人数", fmt: "int" },
+        { key: "vis", label: "进店人数", fmt: "int" },
+        { key: "convV", label: "进店转化率", fmt: "pct" },
+        { key: "convO", label: "下单转化率", fmt: "pct" },
+        { key: "repRate", label: "复购率", fmt: "pct" },
+        { key: "score", label: "评分", fmt: "score" },
+        { key: "econNet30", label: "30天净利(元)", fmt: "money" },
+        { key: "quad", label: "四象限" },
+        { key: "promoSpend", label: "累计推广(元)", fmt: "money" },
+        { key: "promoRatio", label: "累计推广率", fmt: "pct" },
+        { key: "tags", label: "预警标签" },
+      ];
+      const METRIC_META = {
+        net: { label: "商家实收", fmt: "money" },
+        dailyAvg: { label: "日均实收", fmt: "money" },
+        attain: { label: "目标达成率", fmt: "pct" },
+        growth: { label: "环比", fmt: "pct" },
+        ord: { label: "有效订单", fmt: "int" },
+        ticket: { label: "实收客单价", fmt: "money" },
+        gmv: { label: "流水GMV", fmt: "money" },
+        netRate: { label: "实收率", fmt: "pct" },
+        refund: { label: "退单数", fmt: "int" },
+        refRate: { label: "退单率", fmt: "pct" },
+        exp: { label: "曝光人数", fmt: "int" },
+        vis: { label: "进店人数", fmt: "int" },
+        convV: { label: "进店转化率", fmt: "pct" },
+        convO: { label: "下单转化率", fmt: "pct" },
+        repRate: { label: "复购率", fmt: "pct" },
+        score: { label: "评分", fmt: "score" },
+        econNet30: { label: "30天净利", fmt: "money" },
+        promoSpend: { label: "推广花费", fmt: "money" },
+        promoRatio: { label: "推广费率", fmt: "pct" },
+        rev: { label: "实收/收入", fmt: "money" },
+        spend: { label: "推广花费", fmt: "money" },
+        ratio: { label: "推广费率", fmt: "pct" },
+        amt: { label: "销售额", fmt: "money" },
+        qty: { label: "销量", fmt: "int" },
+        gmPct: { label: "毛利率", fmt: "pct" },
+      };
+
+      function resolveWindow(spec) {
+        const dates = RAW.dates || [];
+        const last = Math.max(0, dates.length - 1);
+        let d0, d1;
+        if (spec && spec.date_from && spec.date_to) {
+          d0 = dates.findIndex((d) => d >= spec.date_from); if (d0 < 0) d0 = 0;
+          d1 = last; for (let i = last; i >= 0; i--) { if (dates[i] <= spec.date_to) { d1 = i; break; } }
+          if (d1 < d0) d1 = d0;
+        } else if (spec && spec.range === "all") {
+          d0 = 0; d1 = last;
+        } else if (spec && spec.range === "month_last" && dates.length) {
+          const ym = dates[last].slice(0, 7);
+          d0 = dates.findIndex((d) => d.startsWith(ym)); if (d0 < 0) d0 = 0;
+          d1 = last;
+        } else if (spec && typeof spec.range === "number" && spec.range > 0) {
+          d0 = Math.max(0, last - spec.range + 1); d1 = last;
+        } else if (aiState.followFilter || (spec && spec.range === "follow")) {
+          const w = windowIndices(); d0 = w.d0; d1 = w.d1;
+        } else {
+          d0 = Math.max(0, last - 6); d1 = last;
+        }
+        const len = d1 - d0 + 1;
+        const p1 = d0 - 1, p0 = p1 - len + 1;
+        return { d0, d1, p0: p0 >= 0 ? p0 : -1, p1: p0 >= 0 ? p1 : -1, len, from: dates[d0] || "", to: dates[d1] || "" };
+      }
+      function resolvePlat(spec) {
+        if (spec && spec.platform != null && spec.platform !== "follow") {
+          if (spec.platform === "all" || spec.platform === "") return null;
+          if (spec.platform === 0 || spec.platform === 1 || spec.platform === 2) return spec.platform;
+          const s = String(spec.platform);
+          if (/美团|^0$/.test(s)) return 0;
+          if (/淘宝|闪购|^1$/.test(s)) return 1;
+          if (/京东|^2$/.test(s)) return 2;
+        }
+        if (aiState.followFilter && S.plat !== "all") return Number(S.plat);
+        return null;
+      }
+      function resolveCity(spec) {
+        if (spec && spec.city != null && spec.city !== "follow") return spec.city === "all" ? "" : normCity(spec.city);
+        return (aiState.followFilter && S.city !== "all") ? S.city : "";
+      }
+      function resolveOwner(spec) {
+        if (spec && spec.owner != null && spec.owner !== "follow") return spec.owner === "all" ? "" : spec.owner;
+        return (aiState.followFilter && S.owner !== "all") ? S.owner : "";
+      }
+      function getSpikeSet(spec) {
+        const useNoSpike = (spec && typeof spec.exclude_spike === "boolean") ? spec.exclude_spike : (aiState.followFilter && S.noSpike);
+        const sp = new Set();
+        if (useNoSpike && RAW.meta && RAW.meta.spike_days) RAW.meta.spike_days.forEach((d) => sp.add(d.di));
+        return sp;
+      }
+      function applyCmp(val, op, thr) {
+        if (val == null || !isFinite(val)) return false;
+        if (op === "lt" || op === "<") return val < thr;
+        if (op === "lte" || op === "<=") return val <= thr;
+        if (op === "gt" || op === ">") return val > thr;
+        if (op === "gte" || op === ">=") return val >= thr;
+        if (op === "eq" || op === "=") return Math.abs(val - thr) < 1e-6;
+        return true;
+      }
+      function sortRows(rows, key, order) {
+        if (!key) return rows;
+        const dir = order === "asc" ? 1 : -1;
+        return rows.slice().sort((a, b) => {
+          const av = a[key], bv = b[key];
+          if (av == null && bv == null) return 0;
+          if (av == null) return 1;
+          if (bv == null) return -1;
+          if (typeof av === "number" && typeof bv === "number") return (av - bv) * dir;
+          return String(av).localeCompare(String(bv), "zh-CN") * dir;
+        });
+      }
+      function fmtRangeLabel(w, pIdx, city, owner, storeKw) {
+        const parts = [`${w.from} ~ ${w.to}`];
+        parts.push(pIdx == null ? "全平台" : RAW.meta.platforms[pIdx]);
+        if (city) parts.push(`城市:${city}`);
+        if (owner) parts.push(`负责人:${owner}`);
+        if (storeKw) parts.push(`门店含:${storeKw}`);
+        return parts.join(" · ");
+      }
+      function computeStoresDataset(spec) {
+        const w = resolveWindow(spec);
+        const pIdx = resolvePlat(spec);
+        const city = resolveCity(spec);
+        const owner = resolveOwner(spec);
+        const storeKw = String((spec && spec.store) || "").trim();
+        const sp = getSpikeSet(spec);
+        let nDays = 0;
+        for (let di = w.d0; di <= w.d1; di++) if (!sp.has(di)) nDays++;
+        nDays = Math.max(1, nDays);
+
+        const curM = new Map(), prevM = new Map();
+        const ensure = (m, si) => { let b = m.get(si); if (!b) { b = newBucket(); m.set(si, b); } return b; };
+        for (let i = 0; i < RAW.rows.length; i++) {
+          const r = RAW.rows[i];
+          if (sp.has(r[0])) continue;
+          if (pIdx != null && r[2] !== pIdx) continue;
+          const st = RAW.stores[r[1]];
+          if (city && st.city !== city) continue;
+          if (owner && normOwner(st.owner) !== owner) continue;
+          if (storeKw && st.name.indexOf(storeKw) < 0) continue;
+          if (r[0] >= w.d0 && r[0] <= w.d1) addAtomic(ensure(curM, r[1]), r);
+          else if (w.p0 >= 0 && r[0] >= w.p0 && r[0] <= w.p1) addAtomic(ensure(prevM, r[1]), r);
+        }
+        const econMap = new Map(((RAW.profit && RAW.profit.econ_stores) || []).map((e) => [e.name, e]));
+        const promoMap = new Map(((RAW.promo && RAW.promo.stores) || []).map((p) => [p.name, p]));
+        const expMap = RAW.store_exp || {};
+        const tgt = S.rules.storeDailyTarget;
+        const rThr = S.rules.refundWarnPct / 100, cThr = S.rules.convWarnPct / 100, dThr = S.rules.dropWarnPct / 100;
+
+        let rows = [];
+        RAW.stores.forEach((st) => {
+          if (city && st.city !== city) return;
+          if (owner && normOwner(st.owner) !== owner) return;
+          if (storeKw && st.name.indexOf(storeKw) < 0) return;
+          const cur = finalize(curM.get(st.i) || newBucket());
+          const prv = finalize(prevM.get(st.i) || newBucket());
+          const econ = econMap.get(st.name) || null;
+          const prm = promoMap.get(st.name) || null;
+          const se = expMap[st.i] || {};
+          const dailyAvg = cur.net / nDays;
+          const activeDays = cur.days.size;
+          const attain = tgt > 0 ? dailyAvg / tgt : null;
+          const growth = prv.net > 0 ? (cur.net - prv.net) / prv.net : null;
+          const isInactive = cur.net <= 0 && cur.ord <= 0;
+          const tags = [];
+          let riskScore = 0;
+          if (isInactive) { tags.push(st.age_days === 0 ? "待开业/零单" : "疑似停业"); riskScore = 20; }
+          else {
+            if (cur.refRate != null && cur.refRate >= rThr && cur.refOrd >= 30) { tags.push("退单预警"); riskScore += 45 + cur.refRate * 100; }
+            if (econ && econ.net < 0 && !econ.fixedSuspicious) { tags.push("30天亏损"); riskScore += 35 + Math.min(30, Math.abs(econ.net) / 1000); }
+            if (growth != null && growth <= -dThr) { tags.push("在营下滑"); riskScore += 30 + Math.abs(growth * 100); }
+            if (se.fsRate != null && se.fsRate >= 0.015) { tags.push("食安提醒"); riskScore += 28; }
+            if ((se.mtScore != null && se.mtScore < 4.55) || (se.tbScore != null && se.tbScore < 4.55)) { tags.push("口碑偏低"); riskScore += 16; }
+            if (cur.exp >= 5000 && cur.convV != null && cur.convV < cThr) { tags.push("进店偏低"); riskScore += 12; }
+          }
+          const pri = isInactive ? "休" : (riskScore >= 60 ? "P0" : (riskScore >= 30 ? "P1" : (riskScore > 0 ? "P2" : "优")));
+          rows.push({
+            si: st.i, pri, name: st.name, city: st.city, owner: normOwner(st.owner),
+            age_days: st.age_days, active_days: activeDays,
+            net: cur.net, dailyAvg, attain, growth,
+            ord: cur.ord, ticket: cur.ticket, gmv: cur.gmv, paid: cur.paid,
+            netRate: cur.netRate, refund: cur.refHas > 0 ? cur.ref : null, refRate: cur.refRate,
+            exp: cur.exp, vis: cur.vis, convV: cur.convV, convO: cur.convO, repRate: cur.repRate, score: cur.score,
+            econNet30: econ ? econ.net : null, quad: econ ? econ.quad : "",
+            promoSpend: prm ? prm.spend : null, promoRatio: prm ? prm.ratio : null,
+            tags: tags.join(" / ") || "平稳", riskScore, isInactive,
+          });
+        });
+
+        // 过滤仅活跃或指定阈值
+        if (spec && spec.active_only) rows = rows.filter((r) => !r.isInactive);
+        if (spec && spec.filter && spec.filter.metric && typeof spec.filter.value === "number") {
+          const { metric, op, value } = spec.filter;
+          rows = rows.filter((r) => (!r.isInactive || metric === "net" || metric === "ord") && applyCmp(r[metric], op, value));
+        }
+        if (spec && spec.pri) {
+          const ps = Array.isArray(spec.pri) ? spec.pri : [spec.pri];
+          rows = rows.filter((r) => ps.includes(r.pri));
+        }
+        const sortBy = (spec && spec.sort_by) || "net";
+        const order = (spec && spec.order) || "desc";
+        rows = sortRows(rows, sortBy, order);
+        if (spec && spec.limit && spec.limit > 0 && !spec.keep_all) {
+          rows = rows.slice(0, spec.limit);
+        }
+
+        // 汇总统计（全期筛选后）
+        const totB = newBucket(), prvB = newBucket();
+        for (let i = 0; i < RAW.rows.length; i++) {
+          const r = RAW.rows[i];
+          if (sp.has(r[0])) continue;
+          if (pIdx != null && r[2] !== pIdx) continue;
+          const st = RAW.stores[r[1]];
+          if (city && st.city !== city) continue;
+          if (owner && normOwner(st.owner) !== owner) continue;
+          if (storeKw && st.name.indexOf(storeKw) < 0) continue;
+          if (r[0] >= w.d0 && r[0] <= w.d1) addAtomic(totB, r);
+          else if (w.p0 >= 0 && r[0] >= w.p0 && r[0] <= w.p1) addAtomic(prvB, r);
+        }
+        const tot = finalize(totB), prv = finalize(prvB);
+        const totalNetGrowth = prv.net > 0 ? (tot.net - prv.net) / prv.net : null;
+        const totalOrdGrowth = prv.ord > 0 ? (tot.ord - prv.ord) / prv.ord : null;
+
+        const filterTag = spec && spec.filter ? ` · ${METRIC_META[spec.filter.metric]?.label || spec.filter.metric} ${spec.filter.op === "lt" ? "<" : spec.filter.op === "lte" ? "≤" : spec.filter.op === "gt" ? ">" : "≥"} ${spec.filter.metric && METRIC_META[spec.filter.metric]?.fmt === "pct" ? (spec.filter.value * 100).toFixed(1) + "%" : spec.filter.value}` : "";
+        return {
+          dataset: "stores_summary",
+          title: `门店经营汇总${filterTag}`,
+          sheetName: "门店经营汇总",
+          filename: `鲜东北_门店经营汇总_${w.from}_${w.to}${pIdx != null ? "_" + shortPlat(RAW.meta.platforms[pIdx]) : ""}`,
+          scope: fmtRangeLabel(w, pIdx, city, owner, storeKw) + (sp.size ? " · 已剔峰值日" : "") + ` · ${nDays}天`,
+          columns: STORE_COLS,
+          previewCols: ["pri", "name", "city", "net", "dailyAvg", "attain", "growth", "ord", "refRate", "tags"],
+          rows,
+          summary: {
+            nDays, rowCount: rows.length, activeStores: tot.stores.size,
+            net: tot.net, dailyNet: tot.net / nDays, gmv: tot.gmv, ord: tot.ord,
+            ticket: tot.ticket, refRate: tot.refRate, netRate: tot.netRate,
+            convV: tot.convV, convO: tot.convO, repRate: tot.repRate, score: tot.score,
+            prevNet: prv.net, netGrowth: totalNetGrowth, ordGrowth: totalOrdGrowth,
+            p0Count: rows.filter((x) => x.pri === "P0").length,
+          },
+          openStoreIdx: rows.length === 1 ? rows[0].si : null,
+        };
+      }
+
+      function computeDailyDetail(spec) {
+        const w = resolveWindow(spec);
+        const pIdx = resolvePlat(spec);
+        const city = resolveCity(spec);
+        const owner = resolveOwner(spec);
+        const storeKw = String((spec && spec.store) || "").trim();
+        const sp = getSpikeSet(spec);
+        const cols = [
+          { key: "date", label: "日期" },
+          { key: "name", label: "门店", mask: true },
+          { key: "city", label: "城市" },
+          { key: "owner", label: "负责人" },
+          { key: "platform", label: "平台" },
+          { key: "net", label: "商家实收(元)", fmt: "money" },
+          { key: "gmv", label: "流水GMV(元)", fmt: "money" },
+          { key: "paid", label: "顾客实付(元)", fmt: "money" },
+          { key: "ord", label: "有效订单", fmt: "int" },
+          { key: "ticket", label: "实收客单(元)", fmt: "money" },
+          { key: "refund", label: "退单数", fmt: "int" },
+          { key: "refRate", label: "退单率", fmt: "pct" },
+          { key: "exp", label: "曝光人数", fmt: "int" },
+          { key: "vis", label: "进店人数", fmt: "int" },
+          { key: "newc", label: "新客数", fmt: "int" },
+          { key: "repc", label: "老客数", fmt: "int" },
+          { key: "repRate", label: "复购率", fmt: "pct" },
+          { key: "score", label: "评分", fmt: "score" },
+        ];
+        const rows = [];
+        for (let i = 0; i < RAW.rows.length; i++) {
+          const r = RAW.rows[i];
+          if (r[0] < w.d0 || r[0] > w.d1 || sp.has(r[0])) continue;
+          if (pIdx != null && r[2] !== pIdx) continue;
+          const st = RAW.stores[r[1]];
+          if (city && st.city !== city) continue;
+          if (owner && normOwner(st.owner) !== owner) continue;
+          if (storeKw && st.name.indexOf(storeKw) < 0) continue;
+          const ord = r[6] || 0, ref = r[7];
+          rows.push({
+            date: RAW.dates[r[0]], name: st.name, city: st.city, owner: normOwner(st.owner),
+            platform: RAW.meta.platforms[r[2]], net: r[3] || 0, gmv: r[4] || 0, paid: r[5] || 0,
+            ord, ticket: ord > 0 ? (r[3] || 0) / ord : null,
+            refund: ref, refRate: (ref != null && (ord + ref) > 0) ? ref / (ord + ref) : null,
+            exp: r[8] || 0, vis: r[9] || 0, newc: r[10] || 0, repc: r[11] || 0,
+            repRate: r[12], score: r[13],
+          });
+        }
+        rows.sort((a, b) => a.date === b.date ? b.net - a.net : b.date.localeCompare(a.date));
+        return {
+          dataset: "daily_detail",
+          title: "日度×门店×平台原子明细",
+          sheetName: "日度平台明细",
+          filename: `鲜东北_日度明细_${w.from}_${w.to}${pIdx != null ? "_" + shortPlat(RAW.meta.platforms[pIdx]) : ""}`,
+          scope: fmtRangeLabel(w, pIdx, city, owner, storeKw) + ` · ${rows.length} 条原子行`,
+          columns: cols,
+          previewCols: ["date", "name", "platform", "net", "ord", "ticket", "refRate", "score"],
+          rows,
+          summary: { rowCount: rows.length, net: rows.reduce((s, x) => s + x.net, 0), ord: rows.reduce((s, x) => s + x.ord, 0) },
+        };
+      }
+
+      function computeDailyTrend(spec) {
+        const w = resolveWindow(spec);
+        const pIdx = resolvePlat(spec);
+        const city = resolveCity(spec);
+        const owner = resolveOwner(spec);
+        const storeKw = String((spec && spec.store) || "").trim();
+        const sp = getSpikeSet(spec);
+        const byD = new Map();
+        for (let di = w.d0; di <= w.d1; di++) {
+          if (sp.has(di)) continue;
+          byD.set(di, { b: newBucket(), p0: 0, p1: 0, p2: 0 });
+        }
+        for (let i = 0; i < RAW.rows.length; i++) {
+          const r = RAW.rows[i];
+          if (r[0] < w.d0 || r[0] > w.d1 || sp.has(r[0])) continue;
+          if (pIdx != null && r[2] !== pIdx) continue;
+          const st = RAW.stores[r[1]];
+          if (city && st.city !== city) continue;
+          if (owner && normOwner(st.owner) !== owner) continue;
+          if (storeKw && st.name.indexOf(storeKw) < 0) continue;
+          const slot = byD.get(r[0]); if (!slot) continue;
+          addAtomic(slot.b, r);
+          if (r[2] === 0) slot.p0 += r[3] || 0;
+          else if (r[2] === 1) slot.p1 += r[3] || 0;
+          else if (r[2] === 2) slot.p2 += r[3] || 0;
+        }
+        const cols = [
+          { key: "date", label: "日期" },
+          { key: "stores", label: "活跃店数", fmt: "int" },
+          { key: "net", label: "商家实收(元)", fmt: "money" },
+          { key: "p0", label: "美团实收(元)", fmt: "money" },
+          { key: "p1", label: "淘宝实收(元)", fmt: "money" },
+          { key: "p2", label: "京东实收(元)", fmt: "money" },
+          { key: "ord", label: "有效订单", fmt: "int" },
+          { key: "ticket", label: "实收客单(元)", fmt: "money" },
+          { key: "gmv", label: "流水GMV(元)", fmt: "money" },
+          { key: "netRate", label: "实收率", fmt: "pct" },
+          { key: "refRate", label: "退单率", fmt: "pct" },
+          { key: "convV", label: "进店转化率", fmt: "pct" },
+          { key: "convO", label: "下单转化率", fmt: "pct" },
+        ];
+        const rows = [];
+        for (const [di, slot] of byD.entries()) {
+          const f = finalize(slot.b);
+          rows.push({
+            date: RAW.dates[di], stores: f.stores.size, net: f.net,
+            p0: slot.p0, p1: slot.p1, p2: slot.p2,
+            ord: f.ord, ticket: f.ticket, gmv: f.gmv, netRate: f.netRate,
+            refRate: f.refRate, convV: f.convV, convO: f.convO,
+          });
+        }
+        rows.sort((a, b) => b.date.localeCompare(a.date));
+        return {
+          dataset: "daily_trend",
+          title: "按日经营趋势",
+          sheetName: "按日经营趋势",
+          filename: `鲜东北_日趋势_${w.from}_${w.to}`,
+          scope: fmtRangeLabel(w, pIdx, city, owner, storeKw) + ` · ${rows.length} 天`,
+          columns: cols,
+          previewCols: ["date", "stores", "net", "p0", "p1", "p2", "ord", "refRate"],
+          rows,
+          summary: { rowCount: rows.length, net: rows.reduce((s, x) => s + x.net, 0), ord: rows.reduce((s, x) => s + x.ord, 0) },
+        };
+      }
+
+      function computePlatformCompare(spec) {
+        const w = resolveWindow(spec);
+        const city = resolveCity(spec);
+        const owner = resolveOwner(spec);
+        const storeKw = String((spec && spec.store) || "").trim();
+        const sp = getSpikeSet(spec);
+        const cur = [newBucket(), newBucket(), newBucket()];
+        const prv = [newBucket(), newBucket(), newBucket()];
+        for (let i = 0; i < RAW.rows.length; i++) {
+          const r = RAW.rows[i];
+          if (sp.has(r[0])) continue;
+          const st = RAW.stores[r[1]];
+          if (city && st.city !== city) continue;
+          if (owner && normOwner(st.owner) !== owner) continue;
+          if (storeKw && st.name.indexOf(storeKw) < 0) continue;
+          if (r[0] >= w.d0 && r[0] <= w.d1) addAtomic(cur[r[2]], r);
+          else if (w.p0 >= 0 && r[0] >= w.p0 && r[0] <= w.p1) addAtomic(prv[r[2]], r);
+        }
+        const totNet = cur.reduce((s, b) => s + b.net, 0);
+        const psMap = new Map(((RAW.profit && RAW.profit.plat_summary) || []).map((p) => [p.plat, p]));
+        const pt = (RAW.promo && RAW.promo.totals) || {};
+        const promoSpendByPi = [pt.mtS, pt.tbS, pt.jdS];
+        const promoNetByPi = [pt.mtN, pt.tbN, pt.jdN];
+        const cols = [
+          { key: "platform", label: "平台" },
+          { key: "net", label: "商家实收(元)", fmt: "money" },
+          { key: "share", label: "实收占比", fmt: "pct" },
+          { key: "growth", label: "环比", fmt: "pct" },
+          { key: "ord", label: "有效订单", fmt: "int" },
+          { key: "ticket", label: "实收客单(元)", fmt: "money" },
+          { key: "gmv", label: "流水GMV(元)", fmt: "money" },
+          { key: "netRate", label: "实收率", fmt: "pct" },
+          { key: "refRate", label: "退单率(京东无数据)", fmt: "pct" },
+          { key: "convV", label: "进店转化率", fmt: "pct" },
+          { key: "convO", label: "下单转化率", fmt: "pct" },
+          { key: "score", label: "平均评分", fmt: "score" },
+          { key: "gmHist", label: "累计毛利率", fmt: "pct" },
+          { key: "promoRateHist", label: "累计推广费率", fmt: "pct" },
+        ];
+        const rows = RAW.meta.platforms.map((pName, pi) => {
+          const f = finalize(cur[pi]), pf = finalize(prv[pi]);
+          const ps = psMap.get(pName);
+          return {
+            platform: pName, net: f.net, share: totNet > 0 ? f.net / totNet : null,
+            growth: pf.net > 0 ? (f.net - pf.net) / pf.net : null,
+            ord: f.ord, ticket: f.ticket, gmv: f.gmv, netRate: f.netRate,
+            refRate: pi === 2 ? null : f.refRate, convV: f.convV, convO: f.convO, score: f.score,
+            gmHist: ps && ps.gm != null ? ps.gm / 100 : null,
+            promoRateHist: (promoSpendByPi[pi] != null && promoNetByPi[pi] > 0) ? promoSpendByPi[pi] / promoNetByPi[pi] : null,
+          };
+        });
+        return {
+          dataset: "platform_compare",
+          title: "三平台经营对比",
+          sheetName: "三平台对比",
+          filename: `鲜东北_三平台对比_${w.from}_${w.to}`,
+          scope: fmtRangeLabel(w, null, city, owner, storeKw),
+          columns: cols,
+          previewCols: ["platform", "net", "share", "growth", "ord", "ticket", "netRate", "refRate", "gmHist"],
+          rows,
+          summary: { net: totNet, rowCount: rows.length },
+        };
+      }
+
+      function computeRegionSummary(spec) {
+        const mode = (spec && spec.group_by === "owner") ? "owner" : "city";
+        const stRes = computeStoresDataset(Object.assign({}, spec, { keep_all: true, filter: null }));
+        const map = new Map();
+        for (const r of stRes.rows) {
+          const k = mode === "owner" ? r.owner : r.city;
+          let g = map.get(k);
+          if (!g) {
+            g = { key: k, stores: 0, active: 0, p0: 0, net: 0, gmv: 0, ord: 0, exp: 0, vis: 0, ref: 0, refOrd: 0, econNet30: 0, hasEcon: false };
+            map.set(k, g);
+          }
+          g.stores++;
+          if (!r.isInactive) g.active++;
+          if (r.pri === "P0") g.p0++;
+          g.net += r.net || 0; g.gmv += r.gmv || 0; g.ord += r.ord || 0; g.exp += r.exp || 0; g.vis += r.vis || 0;
+          if (r.refund != null) { g.ref += r.refund; g.refOrd += r.ord || 0; }
+          if (r.econNet30 != null) { g.econNet30 += r.econNet30; g.hasEcon = true; }
+        }
+        const nDays = stRes.summary.nDays || 1;
+        const rows = [...map.values()].map((g) => ({
+          name: g.key, stores: g.stores, active: g.active, p0: g.p0,
+          net: g.net, share: stRes.summary.net > 0 ? g.net / stRes.summary.net : null,
+          storeDailyAvg: g.active > 0 ? g.net / nDays / g.active : 0,
+          attain: (g.active > 0 && S.rules.storeDailyTarget > 0) ? (g.net / nDays / g.active) / S.rules.storeDailyTarget : null,
+          ord: g.ord, ticket: g.ord > 0 ? g.net / g.ord : null,
+          refRate: (g.refOrd + g.ref) > 0 ? g.ref / (g.refOrd + g.ref) : null,
+          econNet30: g.hasEcon ? g.econNet30 : null,
+        })).sort((a, b) => b.net - a.net);
+        const cols = [
+          { key: "name", label: mode === "owner" ? "负责人" : "城市" },
+          { key: "stores", label: "门店数", fmt: "int" },
+          { key: "active", label: "在营店数", fmt: "int" },
+          { key: "net", label: "周期实收(元)", fmt: "money" },
+          { key: "share", label: "实收占比", fmt: "pct" },
+          { key: "storeDailyAvg", label: "店日均实收(元)", fmt: "money" },
+          { key: "attain", label: "目标达成率", fmt: "pct" },
+          { key: "ord", label: "有效订单", fmt: "int" },
+          { key: "ticket", label: "客单价(元)", fmt: "money" },
+          { key: "refRate", label: "退单率", fmt: "pct" },
+          { key: "p0", label: "P0预警店数", fmt: "int" },
+          { key: "econNet30", label: "30天净利(元)", fmt: "money" },
+        ];
+        return {
+          dataset: "region_summary",
+          title: mode === "owner" ? "负责人经营汇总" : "城市区域经营汇总",
+          sheetName: mode === "owner" ? "负责人汇总" : "区域城市汇总",
+          filename: `鲜东北_${mode === "owner" ? "负责人" : "城市"}汇总_${RAW.meta.date_max}`,
+          scope: stRes.scope,
+          columns: cols,
+          previewCols: ["name", "stores", "net", "storeDailyAvg", "attain", "ord", "p0", "econNet30"],
+          rows,
+          summary: { rowCount: rows.length, net: stRes.summary.net },
+        };
+      }
+
+      function computeProfitEcon(spec) {
+        const isMonth = spec && spec.sub === "month";
+        if (isMonth) {
+          const cols = [
+            { key: "label", label: "月份" },
+            { key: "days", label: "天数", fmt: "int" },
+            { key: "stores", label: "门店数", fmt: "int" },
+            { key: "rev", label: "商家实收(元)", fmt: "money" },
+            { key: "cogs", label: "食材成本(元)", fmt: "money" },
+            { key: "gross", label: "毛利(元)", fmt: "money" },
+            { key: "gm", label: "毛利率", fmt: "pct" },
+            { key: "promo", label: "推广费用(元)", fmt: "money" },
+            { key: "fixed", label: "固定成本(元)", fmt: "money" },
+            { key: "net", label: "估算净利(元)", fmt: "money" },
+            { key: "uncovered", label: "未覆盖成本占比", fmt: "pct" },
+          ];
+          const rows = ((RAW.profit && RAW.profit.months) || []).map((m) => ({
+            label: m.label, days: m.days, stores: m.stores, rev: m.rev, cogs: m.cogs,
+            gross: m.gross, gm: m.gm != null ? m.gm / 100 : null, promo: m.promo, fixed: m.fixed,
+            net: m.net, uncovered: m.uncovered_pct != null ? m.uncovered_pct / 100 : null,
+          }));
+          return {
+            dataset: "profit_econ", title: "月度损益估算", sheetName: "月度损益",
+            filename: `鲜东北_月度损益_${RAW.meta.date_max}`,
+            scope: `全历史月度汇总 · ${rows.length} 个月`,
+            columns: cols, previewCols: ["label", "rev", "gross", "gm", "promo", "fixed", "net"],
+            rows, summary: { rowCount: rows.length },
+          };
+        }
+        const stMap = new Map(RAW.stores.map((s) => [s.name, s]));
+        let rows = ((RAW.profit && RAW.profit.econ_stores) || []).map((e) => {
+          const st = stMap.get(e.name);
+          return {
+            name: e.name, city: st ? st.city : "未标注", owner: st ? normOwner(st.owner) : "未分配",
+            quad: e.quad || "", rev: e.rev, ord: e.ord, gross: e.gross,
+            gmPct: e.rev > 0 ? e.gross / e.rev : null, promo: e.promo, fixed: e.fixed,
+            net: e.net, unitNet: e.unitNet, unitMargin: e.unitMargin,
+            breakevenOrd: e.breakevenOrd, gapPct: e.gapPct != null ? e.gapPct / 100 : null,
+            fixedSuspicious: e.fixedSuspicious ? "是" : "否",
+          };
+        });
+        const city = resolveCity(spec), owner = resolveOwner(spec), storeKw = String((spec && spec.store) || "").trim();
+        if (city) rows = rows.filter((r) => r.city === city);
+        if (owner) rows = rows.filter((r) => r.owner === owner);
+        if (storeKw) rows = rows.filter((r) => r.name.indexOf(storeKw) >= 0);
+        if (spec && spec.loss_only) rows = rows.filter((r) => r.net < 0);
+        if (spec && spec.quad) rows = rows.filter((r) => r.quad === spec.quad);
+        rows = sortRows(rows, (spec && spec.sort_by) || "net", (spec && spec.order) || (spec && spec.loss_only ? "asc" : "desc"));
+        const win = (RAW.profit && RAW.profit.econ_window) || {};
+        const cols = [
+          { key: "name", label: "门店", mask: true },
+          { key: "city", label: "城市" },
+          { key: "owner", label: "负责人" },
+          { key: "quad", label: "四象限" },
+          { key: "rev", label: "30天实收(元)", fmt: "money" },
+          { key: "ord", label: "订单量", fmt: "int" },
+          { key: "gross", label: "毛利(元)", fmt: "money" },
+          { key: "gmPct", label: "毛利率", fmt: "pct" },
+          { key: "promo", label: "推广费用(元)", fmt: "money" },
+          { key: "fixed", label: "固定成本(元)", fmt: "money" },
+          { key: "net", label: "30天净利(元)", fmt: "money" },
+          { key: "unitNet", label: "单均净利(元)", fmt: "dec2" },
+          { key: "unitMargin", label: "单均毛利(元)", fmt: "dec2" },
+          { key: "breakevenOrd", label: "盈亏平衡单量", fmt: "int" },
+          { key: "gapPct", label: "距平衡缺口", fmt: "pct" },
+          { key: "fixedSuspicious", label: "固定成本待核" },
+        ];
+        return {
+          dataset: "profit_econ",
+          title: spec && spec.loss_only ? "30天亏损门店清单" : "30天单店盈亏明细",
+          sheetName: "30天盈亏明细",
+          filename: `鲜东北_30天盈亏_${win.to || RAW.meta.date_max}`,
+          scope: `盈利校准窗口 ${win.from || ""} ~ ${win.to || ""} · ${rows.length} 店`,
+          columns: cols,
+          previewCols: ["name", "quad", "rev", "gross", "promo", "fixed", "net", "unitNet", "fixedSuspicious"],
+          rows,
+          summary: {
+            rowCount: rows.length,
+            rev: rows.reduce((s, r) => s + (r.rev || 0), 0),
+            net: rows.reduce((s, r) => s + (r.net || 0), 0),
+            lossCount: rows.filter((r) => r.net < 0).length,
+          },
+        };
+      }
+
+      function computePromo(spec) {
+        if (spec && spec.sub === "daily") {
+          const cols = [
+            { key: "date", label: "日期" },
+            { key: "mtS", label: "美团推广费(元)", fmt: "money" },
+            { key: "mtN", label: "美团实收(元)", fmt: "money" },
+            { key: "tbS", label: "淘宝推广费(元)", fmt: "money" },
+            { key: "tbN", label: "淘宝实收(元)", fmt: "money" },
+            { key: "jdS", label: "京东推广费(元)", fmt: "money" },
+            { key: "jdN", label: "京东实收(元)", fmt: "money" },
+            { key: "totS", label: "合计推广费(元)", fmt: "money" },
+            { key: "ratio", label: "综合推广费率", fmt: "pct" },
+          ];
+          const rows = ((RAW.promo && RAW.promo.daily) || []).map((d) => {
+            const totS = (d[1] || 0) + (d[3] || 0) + (d[5] || 0);
+            const totN = (d[2] || 0) + (d[4] || 0) + (d[6] || 0);
+            return { date: d[0], mtS: d[1], mtN: d[2], tbS: d[3], tbN: d[4], jdS: d[5], jdN: d[6], totS, ratio: totN > 0 ? totS / totN : null };
+          }).sort((a, b) => b.date.localeCompare(a.date));
+          return {
+            dataset: "promo", title: "按日推广花费趋势", sheetName: "按日推广趋势",
+            filename: `鲜东北_按日推广_${RAW.meta.date_max}`,
+            scope: `全历史三平台推广费日序列 · ${rows.length} 天`,
+            columns: cols, previewCols: ["date", "mtS", "tbS", "jdS", "totS", "ratio"],
+            rows, summary: { rowCount: rows.length, totals: (RAW.promo && RAW.promo.totals) || {} },
+          };
+        }
+        let rows = ((RAW.promo && RAW.promo.stores) || []).map((p) => ({
+          name: p.name, spend: p.spend, net: p.net, ord: p.ord,
+          mtS: p.mtS, tbS: p.tbS, jdS: p.jdS, ratio: p.ratio,
+          costPerOrd: p.ord > 0 ? p.spend / p.ord : null,
+        }));
+        const storeKw = String((spec && spec.store) || "").trim();
+        if (storeKw) rows = rows.filter((r) => r.name.indexOf(storeKw) >= 0);
+        rows = sortRows(rows, (spec && spec.sort_by) || "spend", (spec && spec.order) || "desc");
+        const cols = [
+          { key: "name", label: "门店", mask: true },
+          { key: "spend", label: "合计推广费(元)", fmt: "money" },
+          { key: "net", label: "匹配实收(元)", fmt: "money" },
+          { key: "ratio", label: "综合推广费率", fmt: "pct" },
+          { key: "ord", label: "订单数", fmt: "int" },
+          { key: "costPerOrd", label: "单均推广(元)", fmt: "dec2" },
+          { key: "mtS", label: "美团推广(元)", fmt: "money" },
+          { key: "tbS", label: "淘宝推广(元)", fmt: "money" },
+          { key: "jdS", label: "京东推广(元)", fmt: "money" },
+        ];
+        return {
+          dataset: "promo", title: "门店推广费与费率明细", sheetName: "推广费率明细",
+          filename: `鲜东北_推广明细_${RAW.meta.date_max}`,
+          scope: `三平台推广账单去重汇总 · ${rows.length} 店`,
+          columns: cols, previewCols: ["name", "spend", "net", "ratio", "mtS", "tbS", "jdS"],
+          rows, summary: { rowCount: rows.length, totals: (RAW.promo && RAW.promo.totals) || {} },
+        };
+      }
+
+      function computeProducts(spec) {
+        if (spec && spec.sub === "unmatched") {
+          const rows = (RAW.profit && RAW.profit.unmatched_top) || [];
+          const cols = [
+            { key: "plat", label: "平台" },
+            { key: "product", label: "未匹配商品SKU" },
+            { key: "qty", label: "销量", fmt: "int" },
+            { key: "reason", label: "原因" },
+          ];
+          return {
+            dataset: "products", title: "未匹配成本卡 SKU 清单", sheetName: "未匹配成本SKU",
+            filename: `鲜东北_未匹配SKU_${RAW.meta.date_max}`,
+            scope: `共 ${RAW.profit ? RAW.profit.unmatched_count : rows.length} 个未匹配项`,
+            columns: cols, previewCols: ["plat", "product", "qty", "reason"],
+            rows, summary: { rowCount: rows.length },
+          };
+        }
+        const pIdx = resolvePlat(spec);
+        let list = [];
+        let title = "畅销商品排行榜（全平台）";
+        if (pIdx != null && RAW.products && RAW.products.by_plat) {
+          const pName = RAW.meta.platforms[pIdx];
+          const bp = RAW.products.by_plat[pName];
+          list = (bp && bp.hot20) || [];
+          title = `畅销商品排行榜（${pName}）`;
+        } else if (spec && spec.range === 7 && RAW.products && RAW.products.hot_recent7) {
+          list = RAW.products.hot_recent7;
+          title = "近 7 天畅销商品榜（美团）";
+        } else {
+          list = (RAW.products && (RAW.products.hot_all || RAW.products.hot_skus)) || [];
+        }
+        const rows = list.slice(0, (spec && spec.limit > 0) ? spec.limit : list.length).map((x, idx) => ({
+          rank: idx + 1, name: x.name, qty: x.qty, amt: x.amt,
+          unitPrice: x.unitPrice, stores: x.stores || null,
+          mt: x.plats ? x.plats.mt : null, tb: x.plats ? x.plats.tb : null, jd: x.plats ? x.plats.jd : null,
+        }));
+        const cols = [
+          { key: "rank", label: "排名", fmt: "int" },
+          { key: "name", label: "商品名称" },
+          { key: "qty", label: "销量", fmt: "int" },
+          { key: "amt", label: "销售额(元)", fmt: "money" },
+          { key: "unitPrice", label: "均价(元)", fmt: "dec2" },
+          { key: "stores", label: "门店数", fmt: "int" },
+          { key: "mt", label: "美团销售额", fmt: "money" },
+          { key: "tb", label: "淘宝销售额", fmt: "money" },
+          { key: "jd", label: "京东销售额", fmt: "money" },
+        ];
+        return {
+          dataset: "products", title, sheetName: "畅销商品榜",
+          filename: `鲜东北_畅销商品_${RAW.meta.date_max}`,
+          scope: `${title} · Top ${rows.length}`,
+          columns: cols, previewCols: ["rank", "name", "qty", "amt", "unitPrice"],
+          rows, summary: { rowCount: rows.length },
+        };
+      }
+
+      function computeChannels() {
+        const subMap = new Map(((RAW.deep && RAW.deep.subsidy_by_ch) || []).map((x) => [`${x.plat}|${x.ch}`, x]));
+        const rows = (((RAW.deep && RAW.deep.channels) && RAW.deep.channels.rows) || []).map((c) => {
+          const sb = subMap.get(`${c.plat}|${c.ch}`);
+          return {
+            plat: c.plat, ch: c.ch, orders: c.orders, rev: c.rev, net: c.net,
+            cogs: c.cogs, gross: c.gross, gmPct: c.gmPct != null ? c.gmPct / 100 : null,
+            unitRev: c.unitRev, unitCogs: c.unitCogs, unitGross: c.unitGross,
+            merSub: sb ? sb.mer : null, platSub: sb ? sb.platSub : null, merShare: sb && sb.merShare != null ? sb.merShare / 100 : null,
+          };
+        });
+        const cols = [
+          { key: "plat", label: "平台" },
+          { key: "ch", label: "端口/渠道" },
+          { key: "orders", label: "订单量", fmt: "int" },
+          { key: "rev", label: "渠道收入(元)", fmt: "money" },
+          { key: "net", label: "商家实收(元)", fmt: "money" },
+          { key: "cogs", label: "食材成本(元)", fmt: "money" },
+          { key: "gross", label: "毛利(元)", fmt: "money" },
+          { key: "gmPct", label: "毛利率", fmt: "pct" },
+          { key: "unitGross", label: "单均毛利(元)", fmt: "dec2" },
+          { key: "merSub", label: "商家补贴(元)", fmt: "money" },
+          { key: "platSub", label: "平台补贴(元)", fmt: "money" },
+          { key: "merShare", label: "商家承担占比", fmt: "pct" },
+        ];
+        return {
+          dataset: "channels", title: "8端口子渠道单位经济与补贴", sheetName: "子渠道单位经济",
+          filename: `鲜东北_子渠道分析_${RAW.meta.date_max}`,
+          scope: `三平台 8 大细分端口汇总`,
+          columns: cols, previewCols: ["plat", "ch", "orders", "rev", "gmPct", "unitGross", "merShare"],
+          rows, summary: { rowCount: rows.length },
+        };
+      }
+
+      function computeAnomalies(spec) {
+        const stRes = computeStoresDataset(Object.assign({}, spec, { keep_all: true, filter: null, pri: null }));
+        const allAnom = stRes.rows
+          .filter((r) => r.pri === "P0" || r.pri === "P1" || r.pri === "P2")
+          .sort((a, b) => b.riskScore - a.riskScore);
+        const rows = (spec && spec.pri)
+          ? allAnom.filter((r) => (Array.isArray(spec.pri) ? spec.pri : [spec.pri]).includes(r.pri))
+          : allAnom;
+        const priTag = (spec && spec.pri) ? `（仅 ${Array.isArray(spec.pri) ? spec.pri.join("/") : spec.pri}）` : "";
+        return {
+          dataset: "anomalies", title: `异常预警门店清单${priTag}`, sheetName: "异常预警清单",
+          filename: `鲜东北_异常门店_${RAW.meta.date_max}`,
+          scope: `${stRes.scope} · 命中:${rows.length}家（全盘 P0:${allAnom.filter((x) => x.pri === "P0").length} / P1:${allAnom.filter((x) => x.pri === "P1").length} / P2:${allAnom.filter((x) => x.pri === "P2").length}）`,
+          columns: STORE_COLS,
+          previewCols: ["pri", "name", "city", "owner", "dailyAvg", "growth", "refRate", "econNet30", "tags"],
+          rows,
+          summary: {
+            rowCount: rows.length,
+            p0: allAnom.filter((x) => x.pri === "P0").length,
+            p1: allAnom.filter((x) => x.pri === "P1").length,
+            p2: allAnom.filter((x) => x.pri === "P2").length,
+            hiddenFees: RAW.raw_audit && RAW.raw_audit.hidden_fees,
+          },
+        };
+      }
+
+      function computeRealtime() {
+        const rt = RAW.realtime;
+        if (!rt) {
+          return { dataset: "realtime", title: "今日实时快照", sheetName: "今日实时", filename: "鲜东北_今日实时", scope: "暂无实时快照", columns: [], previewCols: [], rows: [], summary: {} };
+        }
+        const rows = [
+          {
+            platform: "美团外卖",
+            turnover: rt.meituan && rt.meituan.realtime ? rt.meituan.realtime.turnover : null,
+            orders: rt.meituan && rt.meituan.realtime ? rt.meituan.realtime.validOrders : null,
+            yTurnover: rt.meituan && rt.meituan.realtime ? rt.meituan.realtime.yesterdayTurnover : null,
+            yOrders: rt.meituan && rt.meituan.realtime ? rt.meituan.realtime.yesterdayValidOrders : null,
+            note: "预计订单收入口径",
+          },
+          {
+            platform: "淘宝闪购",
+            turnover: rt.tb && rt.tb.orders ? rt.tb.orders.validOrderAmountToday : null,
+            orders: rt.tb && rt.tb.orders ? rt.tb.orders.validOrdersToday : null,
+            yTurnover: rt.tb && rt.tb.orders ? rt.tb.orders.compareValidOrderAmount : null,
+            yOrders: rt.tb && rt.tb.orders ? rt.tb.orders.compareValidOrders : null,
+            note: "有效订单额口径",
+          },
+          {
+            platform: "京东外卖",
+            turnover: rt.jd && rt.jd.realtime ? rt.jd.realtime.turnover : null,
+            orders: rt.jd && rt.jd.orders ? rt.jd.orders.todayValidOrders : null,
+            yTurnover: null,
+            yOrders: rt.jd && rt.jd.orders ? rt.jd.orders.yesterdayValidOrders : null,
+            note: "京东未提供全量今日营业额，留空不估算",
+          },
+        ];
+        const cols = [
+          { key: "platform", label: "平台" },
+          { key: "turnover", label: "今日实时额(元)", fmt: "money" },
+          { key: "orders", label: "今日有效订单", fmt: "int" },
+          { key: "yTurnover", label: "昨日同期额(元)", fmt: "money" },
+          { key: "yOrders", label: "昨日订单", fmt: "int" },
+          { key: "note", label: "口径说明" },
+        ];
+        return {
+          dataset: "realtime", title: "今日实时盘中快照（独立口径）", sheetName: "今日实时",
+          filename: `鲜东北_今日实时_${(rt.generatedAt || "").slice(0, 10) || RAW.meta.date_max}`,
+          scope: `采集时间：${rt.generatedAt || "—"}`,
+          columns: cols, previewCols: ["platform", "turnover", "orders", "yTurnover", "yOrders", "note"],
+          rows, summary: { generatedAt: rt.generatedAt, rowCount: rows.length },
+        };
+      }
+
+      function computeWorkbookAll(spec) {
+        const s1 = computeStoresDataset(Object.assign({}, spec, { keep_all: true }));
+        const s2 = computeDailyDetail(spec);
+        const s3 = computeRegionSummary(Object.assign({}, spec, { group_by: "city" }));
+        const s4 = computeProfitEcon({});
+        const s5 = computePromo({});
+        const s6 = computeProducts({});
+        const s7 = computeAnomalies(spec);
+        return {
+          dataset: "workbook_all",
+          title: "全量经营分析多 Sheet 工作簿",
+          filename: `鲜东北_全量经营报表_${RAW.meta.date_max}`,
+          scope: `${s1.scope} · 含 7 张完整工作表`,
+          sheets: [
+            { name: s1.sheetName, columns: s1.columns, rows: s1.rows },
+            { name: s2.sheetName, columns: s2.columns, rows: s2.rows },
+            { name: s3.sheetName, columns: s3.columns, rows: s3.rows },
+            { name: s4.sheetName, columns: s4.columns, rows: s4.rows },
+            { name: s5.sheetName, columns: s5.columns, rows: s5.rows },
+            { name: s6.sheetName, columns: s6.columns, rows: s6.rows },
+            { name: s7.sheetName, columns: s7.columns, rows: s7.rows },
+          ],
+          columns: s1.columns,
+          previewCols: s1.previewCols,
+          rows: s1.rows,
+          summary: { sheetCount: 7, rowCount: s1.rows.length + s2.rows.length + s3.rows.length + s4.rows.length + s5.rows.length + s6.rows.length + s7.rows.length },
+        };
+      }
+
+      function executeSpec(spec) {
+        const ds = (spec && spec.dataset) || "stores_summary";
+        if (ds === "daily_detail") return computeDailyDetail(spec);
+        if (ds === "daily_trend") return computeDailyTrend(spec);
+        if (ds === "platform_compare") return computePlatformCompare(spec);
+        if (ds === "region_summary") return computeRegionSummary(spec);
+        if (ds === "profit_econ") return computeProfitEcon(spec);
+        if (ds === "promo") return computePromo(spec);
+        if (ds === "products") return computeProducts(spec);
+        if (ds === "channels") return computeChannels(spec);
+        if (ds === "anomalies") return computeAnomalies(spec);
+        if (ds === "realtime") return computeRealtime(spec);
+        if (ds === "workbook_all") return computeWorkbookAll(spec);
+        return computeStoresDataset(spec);
+      }
+
+      // ---- 本地自然语言意图解析 ----
+      function parseDateRangeFromText(q) {
+        const dates = RAW.dates || [];
+        const maxD = dates[dates.length - 1] || "";
+        const maxYear = maxD.slice(0, 4) || "2026";
+        // 显式 YYYY-MM-DD ~ YYYY-MM-DD
+        const fullMatches = q.match(/\d{4}-\d{1,2}-\d{1,2}/g);
+        if (fullMatches && fullMatches.length >= 2) {
+          const norm = (s) => s.split("-").map((x, i) => i ? x.padStart(2, "0") : x).join("-");
+          return { date_from: norm(fullMatches[0]), date_to: norm(fullMatches[1]) };
+        }
+        if (fullMatches && fullMatches.length === 1) {
+          const d = fullMatches[0].split("-").map((x, i) => i ? x.padStart(2, "0") : x).join("-");
+          return { date_from: d, date_to: d };
+        }
+        // 显式 M月D日 ~ M月D日
+        const mdMatches = [...q.matchAll(/(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/g)];
+        if (mdMatches.length >= 2) {
+          const d0 = `${maxYear}-${mdMatches[0][1].padStart(2, "0")}-${mdMatches[0][2].padStart(2, "0")}`;
+          const d1 = `${maxYear}-${mdMatches[1][1].padStart(2, "0")}-${mdMatches[1][2].padStart(2, "0")}`;
+          return { date_from: d0 <= d1 ? d0 : d1, date_to: d0 <= d1 ? d1 : d0 };
+        }
+        if (mdMatches.length === 1) {
+          const d = `${maxYear}-${mdMatches[0][1].padStart(2, "0")}-${mdMatches[0][2].padStart(2, "0")}`;
+          return { date_from: d, date_to: d };
+        }
+        // 显式月份：10月 / 11月 / 12月
+        const mm = q.match(/(\d{1,2})\s*月/);
+        if (mm) {
+          const ym = `${maxYear}-${mm[1].padStart(2, "0")}`;
+          const hit = dates.filter((d) => d.startsWith(ym));
+          if (hit.length) return { date_from: hit[0], date_to: hit[hit.length - 1] };
+        }
+        if (/昨天|最新一天|昨日/.test(q) && dates.length) return { date_from: maxD, date_to: maxD };
+        const rel = q.match(/近\s*(\d+)\s*天/);
+        if (rel) return { range: Math.max(1, Math.min(365, parseInt(rel[1], 10))) };
+        if (/本周|这周|一周/.test(q)) return { range: 7 };
+        if (/全部|全历史|全期|所有时间/.test(q)) return { range: "all" };
+        return {};
+      }
+      function parseLocalIntent(rawQ) {
+        const q = String(rawQ || "").trim();
+        const spec = Object.assign({ dataset: "stores_summary" }, parseDateRangeFromText(q));
+        const wantExport = /导出|下载|生成.*表|export|xlsx|excel|csv/i.test(q);
+        const exportFmt = /csv/i.test(q) && !/xlsx|excel/i.test(q) ? "csv" : "xlsx";
+        const topReq = q.match(/(?:top|前)\s*(\d+)/i);
+        const topLim = topReq ? Math.max(1, Math.min(50, parseInt(topReq[1], 10))) : null;
+
+        // 平台
+        if (/美团/.test(q)) spec.platform = 0;
+        else if (/淘宝|闪购/.test(q)) spec.platform = 1;
+        else if (/京东/.test(q)) spec.platform = 2;
+
+        // 城市 & 负责人 & 门店（动态匹配 RAW.stores）
+        const cities = [...new Set(RAW.stores.map((s) => s.city))].sort((a, b) => b.length - a.length);
+        for (const c of cities) { if (c && c !== "未标注" && q.includes(c)) { spec.city = c; break; } }
+        const owners = [...new Set(RAW.stores.map((s) => normOwner(s.owner)))].sort((a, b) => b.length - a.length);
+        for (const o of owners) { if (o && o !== "未分配" && q.includes(o)) { spec.owner = o; break; } }
+        const storesByLen = RAW.stores.slice().sort((a, b) => b.name.length - a.name.length);
+        for (const st of storesByLen) {
+          const clean = st.name.replace(/^[-·\s]+/, "");
+          if (clean.length >= 2 && q.includes(clean)) { spec.store = st.name; break; }
+        }
+
+        // 数据集识别
+        if (/全量.*(工作簿|报表|多表|excel|xlsx)|一键全量|全部数据.*导出/i.test(q)) {
+          spec.dataset = "workbook_all";
+        } else if (/今日实时|实时数据|盘中|现在卖了/.test(q)) {
+          spec.dataset = "realtime";
+        } else if (/原子|日度明细|每天.*明细|导出明细|销售明细/.test(q)) {
+          spec.dataset = "daily_detail";
+        } else if (/趋势|按日|每天|逐日|日实收走势/.test(q)) {
+          spec.dataset = "daily_trend";
+        } else if (/未匹配.*(sku|商品|成本)/i.test(q)) {
+          spec.dataset = "products"; spec.sub = "unmatched";
+        } else if (/商品|sku|畅销|热卖|爆品|单品|菜品/i.test(q)) {
+          spec.dataset = "products";
+          if (topLim) spec.limit = topLim;
+        } else if (/推广|投流|广告|点金|京准通|费率/.test(q)) {
+          spec.dataset = "promo";
+          if (/按日|趋势|每天/.test(q)) spec.sub = "daily";
+        } else if (/端口|子渠道|拼好饭|神抢手|超抢手|补贴/.test(q)) {
+          spec.dataset = "channels";
+        } else if (/月度损益|月报|每月.*利润|盈亏汇总/.test(q)) {
+          spec.dataset = "profit_econ"; spec.sub = "month";
+        } else if (/亏损|亏钱|负利润|盈利|净利|盈亏|四象限|明星店|小而美|待扭亏/.test(q)) {
+          spec.dataset = "profit_econ";
+          if (/亏损|亏钱|负利润/.test(q)) spec.loss_only = true;
+          if (/明星店/.test(q)) spec.quad = "明星店";
+          else if (/小而美/.test(q)) spec.quad = "小而美";
+          else if (/待扭亏/.test(q)) spec.quad = "待扭亏";
+          else if (/规模待变现/.test(q)) spec.quad = "规模待变现";
+        } else if (/异常|预警|问题门店|p0|隐性费/i.test(q)) {
+          spec.dataset = "anomalies";
+          if (/\bp0\b/i.test(q) && !/p1|p2|全部|所有/i.test(q)) spec.pri = ["P0"];
+          else if (/\bp1\b/i.test(q) && !/p0|p2|全部|所有/i.test(q)) spec.pri = ["P1"];
+        } else if (/平台对比|三平台|哪个平台|美团.*淘宝|渠道占比/.test(q)) {
+          spec.dataset = "platform_compare";
+        } else if (/城市|区域|哪个城市|按城市/.test(q) && !spec.city) {
+          spec.dataset = "region_summary"; spec.group_by = "city";
+        } else if (/负责人|督导|按负责人/.test(q) && !spec.owner) {
+          spec.dataset = "region_summary"; spec.group_by = "owner";
+        } else if (wantExport && /所有门店|全部门店|门店汇总|门店表/.test(q)) {
+          spec.dataset = "stores_summary";
+        }
+
+        // 指标与阈值识别（门店汇总）
+        if (spec.dataset === "stores_summary") {
+          let metric = "net";
+          if (/日均/.test(q)) metric = "dailyAvg";
+          else if (/目标达成|达成率/.test(q)) metric = "attain";
+          else if (/退单率|退款率/.test(q)) metric = "refRate";
+          else if (/退单|退款/.test(q)) metric = "refund";
+          else if (/进店转化/.test(q)) metric = "convV";
+          else if (/下单转化|转化率/.test(q)) metric = "convO";
+          else if (/客单/.test(q)) metric = "ticket";
+          else if (/复购/.test(q)) metric = "repRate";
+          else if (/评分|体验分/.test(q)) metric = "score";
+          else if (/订单|单量/.test(q)) metric = "ord";
+          else if (/实收率/.test(q)) metric = "netRate";
+          else if (/环比|下滑|下降|增长/.test(q)) metric = "growth";
+          else if (/流水|gmv/i.test(q)) metric = "gmv";
+          else if (/实收|营业额|收入/.test(q)) metric = "net";
+
+          const cmpM = q.match(/(低于|小于|不到|不超过|不高于|高于|大于|超过|不低于|至少|<=|>=|<|>)\s*(\d+(?:\.\d+)?)\s*(万|%|％)?/);
+          if (cmpM) {
+            const opTxt = cmpM[1];
+            let val = parseFloat(cmpM[2]);
+            const unit = cmpM[3] || "";
+            if (unit === "万") val *= 10000;
+            else if (unit === "%" || unit === "％" || METRIC_META[metric]?.fmt === "pct") val /= 100;
+            const op = /不超过|不高于|<=/.test(opTxt) ? "lte" : (/低于|小于|不到|</.test(opTxt) ? "lt" : (/不低于|至少|>=/.test(opTxt) ? "gte" : "gt"));
+            spec.filter = { metric, op, value: val };
+            spec.sort_by = metric;
+            spec.order = (op === "lt" || op === "lte") ? "asc" : "desc";
+          } else {
+            spec.sort_by = metric;
+            const topM = q.match(/(?:top|前)\s*(\d+)/i);
+            const botM = q.match(/(?:倒数|最差|最低|后)\s*(\d+)/);
+            if (botM) { spec.order = "asc"; spec.limit = Math.min(50, parseInt(botM[1], 10)); spec.active_only = true; }
+            else if (topM) { spec.order = "desc"; spec.limit = Math.min(50, parseInt(topM[1], 10)); }
+            else if (/下滑|下降|掉得最多|跌幅/.test(q)) { spec.sort_by = "growth"; spec.order = "asc"; spec.active_only = true; }
+            else if (/增长|涨得最多|涨幅/.test(q)) { spec.sort_by = "growth"; spec.order = "desc"; spec.active_only = true; }
+            else if (/最好|最高|排行|排名|表现最好/.test(q)) { spec.order = "desc"; }
+          }
+        }
+        return { spec, wantExport, exportFmt };
+      }
+
+      function buildLocalNarrative(res, q) {
+        const s = res.summary || {};
+        const lines = [];
+        if (res.dataset === "workbook_all") {
+          lines.push(`已为你生成 **全量经营分析多 Sheet 工作簿**（7 张工作表，共 **${nf(s.rowCount)}** 行），涵盖门店汇总、日度明细、城市区域、30天盈亏、推广费率、畅销商品与异常预警。`);
+          lines.push(`口径范围：${res.scope}。`);
+          return lines.join("\n\n");
+        }
+        if (res.dataset === "realtime") {
+          const rt = RAW.realtime;
+          if (!rt) return "当前数据快照里暂未包含今日实时数据。";
+          lines.push(`**今日实时独立快照**（采集于 ${rt.generatedAt || "—"}，不与历史日度混算）：`);
+          const items = res.rows.map((r) => `- **${r.platform}**：${r.turnover != null ? `实时额 **${yuan(r.turnover, 2)}**，` : "实时营业额暂无（不估算），"}有效订单 **${nf(r.orders)}** 单${r.yOrders != null ? `（昨日 ${nf(r.yOrders)} 单）` : ""}`);
+          lines.push(items.join("\n"));
+          return lines.join("\n\n");
+        }
+        if (res.dataset === "platform_compare") {
+          lines.push(`**${res.title}**（${res.scope}），合计商家实收 **${wan(s.net, 2)}**：`);
+          lines.push(res.rows.map((r) => `- **${r.platform}**：实收 **${wan(r.net, 2)}**（占比 ${pct(r.share)}），环比 ${r.growth == null ? "—" : (r.growth >= 0 ? "+" : "") + pct(r.growth)}，订单 **${nf(r.ord)}**，客单 ${yuan(r.ticket, 2)}，实收率 ${pct(r.netRate)}，累计毛利率 ${pct(r.gmHist)}`).join("\n"));
+          lines.push(`提示：京东外卖导出无退单字段，退单率已留空不计为 0%。`);
+          return lines.join("\n\n");
+        }
+        if (res.dataset === "profit_econ") {
+          if (res.sheetName === "月度损益") {
+            lines.push(`**月度损益估算**（共 ${res.rows.length} 个月）：`);
+            lines.push(res.rows.map((r) => `- **${r.label}**：实收 **${wan(r.rev, 2)}**，毛利 ${wan(r.gross, 2)}（${pct(r.gm)}），推广 ${wan(r.promo, 2)}，固定 ${wan(r.fixed, 2)}，净利 **${wan(r.net, 2)}**`).join("\n"));
+          } else {
+            lines.push(`**${res.title}**（${res.scope}）：共匹配 **${res.rows.length}** 家门店，合计 30 天实收 **${wan(s.rev, 2)}**，合计净利 **${wan(s.net, 2)}**，亏损门店 **${s.lossCount}** 家。`);
+            const top = res.rows.slice(0, 5);
+            if (top.length) lines.push(top.map((r) => `- **${maskName(r.name)}**（${r.quad || "—"}）：净利 **${wan(r.net, 2)}**，单均净利 ${r.unitNet != null ? yuan(r.unitNet, 2) : "—"}，30天实收 ${wan(r.rev, 2)}${r.fixedSuspicious === "是" ? "（固定成本待核）" : ""}`).join("\n"));
+          }
+          return lines.join("\n\n");
+        }
+        if (res.dataset === "anomalies") {
+          lines.push(`**${res.title}**（${res.scope}）：共识别 **${res.rows.length}** 家待关注门店（P0 紧急 **${s.p0}** 家、P1 重点 **${s.p1}** 家、P2 观察 **${s.p2}** 家）。`);
+          const top = res.rows.slice(0, 5);
+          if (top.length) lines.push(top.map((r) => `- **[${r.pri}] ${maskName(r.name)}**（${r.city}·${r.owner}）：日均 **${yuan(r.dailyAvg, 0)}**，环比 ${r.growth == null ? "—" : (r.growth >= 0 ? "+" : "") + pct(r.growth)}，退单率 ${r.refRate == null ? "—" : pct(r.refRate)} · 标签：${r.tags}`).join("\n"));
+          if (s.hiddenFees && s.hiddenFees.grand_total) {
+            lines.push(`原始账单隐性费用审计（${RAW.raw_audit.meta.period}）：合计 **${wan(s.hiddenFees.grand_total, 2)}**（保险 ${wan(s.hiddenFees.insurance_total, 2)} + 账单推广 ${wan(s.hiddenFees.bill_promo_total, 2)} + 违约罚款 ${wan(s.hiddenFees.penalty_total, 2)}）。`);
+          }
+          return lines.join("\n\n");
+        }
+        if (res.dataset === "promo") {
+          const t = s.totals || {};
+          lines.push(`**${res.title}**（${res.scope}）：累计三平台推广费 **${wan(t.spend, 2)}**，对应实收 **${wan(t.net, 2)}**，综合推广费率 **${pct(t.ratio, 2)}**（美团 ${wan(t.mtS, 2)} / 淘宝 ${wan(t.tbS, 2)} / 京东 ${wan(t.jdS, 2)}）。`);
+          if (res.rows.length && res.sheetName === "推广费率明细") {
+            lines.push("推广费 Top 5：" + res.rows.slice(0, 5).map((r) => `${maskName(r.name)}(${wan(r.spend, 2)}, ${pct(r.ratio)})`).join("、"));
+          }
+          return lines.join("\n\n");
+        }
+        if (res.dataset === "products") {
+          lines.push(`**${res.title}**（${res.scope}）：`);
+          lines.push(res.rows.slice(0, 5).map((r) => r.rank ? `- Top${r.rank} **${r.name}**：销量 **${nf(r.qty)}**，销售额 **${wan(r.amt, 2)}**，均价 ${yuan(r.unitPrice, 2)}` : `- **${r.plat}** · ${r.product}（销量 ${nf(r.qty)}）`).join("\n"));
+          return lines.join("\n\n");
+        }
+        if (res.dataset === "channels") {
+          lines.push(`**${res.title}**（${res.scope}）：`);
+          lines.push(res.rows.slice(0, 8).map((r) => `- **${r.plat}·${r.ch}**：${nf(r.orders)} 单，收入 **${wan(r.rev, 2)}**，毛利率 **${pct(r.gmPct)}**，单均毛利 ${yuan(r.unitGross, 2)}`).join("\n"));
+          return lines.join("\n\n");
+        }
+        if (res.dataset === "region_summary") {
+          lines.push(`**${res.title}**（${res.scope}），共 **${res.rows.length}** 个分组，总实收 **${wan(s.net, 2)}**：`);
+          lines.push(res.rows.slice(0, 6).map((r) => `- **${r.name}**（${r.active}/${r.stores}店）：实收 **${wan(r.net, 2)}**（${pct(r.share)}），店日均 **${yuan(r.storeDailyAvg, 0)}**，P0预警 ${r.p0} 家`).join("\n"));
+          return lines.join("\n\n");
+        }
+        if (res.dataset === "daily_detail" || res.dataset === "daily_trend") {
+          lines.push(`**${res.title}**（${res.scope}）：共 **${nf(s.rowCount)}** 行，合计实收 **${wan(s.net, 2)}**，有效订单 **${nf(s.ord)}** 单。点击下方按钮即可导出完整 Excel / CSV。`);
+          return lines.join("\n\n");
+        }
+        // stores_summary
+        if (res.rows.length === 1) {
+          const r = res.rows[0];
+          lines.push(`**${maskName(r.name)}**（${r.city} · ${r.owner} · 评级 **${r.pri}**）\n周期：${res.scope}`);
+          lines.push(`- 商家实收：**${wan(r.net, 2)}**（日均 **${yuan(r.dailyAvg, 0)}** vs 目标 ¥${nf(S.rules.storeDailyTarget)}，达成 **${pct(r.attain)}**）\n- 环比变化：${r.growth == null ? "—" : (r.growth >= 0 ? "+" : "") + pct(r.growth)}｜订单 **${nf(r.ord)}**｜客单 **${yuan(r.ticket, 2)}**\n- 转化/口碑：进店 **${pct(r.convV)}** · 下单 **${pct(r.convO)}** · 退单 **${r.refRate == null ? "—" : pct(r.refRate)}** · 评分 ${r.score == null ? "—" : r.score.toFixed(2)}\n- 盈利与标签：30天净利 ${r.econNet30 == null ? "—" : wan(r.econNet30, 2)}（${r.quad || "—"}）｜标签：**${r.tags}**`);
+          return lines.join("\n\n");
+        }
+        lines.push(`**${res.title}**（${res.scope}）`);
+        lines.push(`- 筛选范围合计：**${wan(s.net, 2)}**（日均 **${wan(s.dailyNet, 2)}**），较上一等长周期 ${s.netGrowth == null ? "暂无对比" : `**${s.netGrowth >= 0 ? "+" : ""}${pct(s.netGrowth)}**`}\n- 有效订单：**${nf(s.ord)}** 单${s.ordGrowth == null ? "" : `（环比 ${s.ordGrowth >= 0 ? "+" : ""}${pct(s.ordGrowth)}）`}｜实收客单 **${yuan(s.ticket, 2)}**｜退单率 **${s.refRate == null ? "—" : pct(s.refRate)}**\n- 匹配门店：**${res.rows.length}** 家（活跃 ${s.activeStores} 家，P0 预警 ${s.p0Count} 家）`);
+        if (res.rows.length) {
+          lines.push("前 5 条预览：\n" + res.rows.slice(0, 5).map((r) => `- **${maskName(r.name)}**（${r.city}）：实收 ${wan(r.net, 2)}，日均 ${yuan(r.dailyAvg, 0)}，达成 ${pct(r.attain)}，${r.tags}`).join("\n"));
+        }
+        return lines.join("\n\n");
+      }
+
+      function compactEvidenceForLlm(res) {
+        const s = res.summary || {};
+        const head = `【数据集】${res.title}（${res.scope}）\n【汇总】${JSON.stringify(s)}`;
+        const cols = res.previewCols && res.previewCols.length ? res.columns.filter((c) => res.previewCols.includes(c.key)) : res.columns.slice(0, 10);
+        const header = cols.map((c) => c.label).join(" | ");
+        const sample = (res.rows || []).slice(0, 25).map((r) => cols.map((c) => XdbExport.formatCellText(r[c.key], c.fmt, c.mask)).join(" | "));
+        const extra = res.rows && res.rows.length > 25 ? `\n（仅展示前 25 行供分析，完整 ${res.rows.length} 行已提供给用户下载卡片）` : "";
+        return `${head}\n${header}\n${sample.join("\n")}${extra}`;
+      }
+
+      function ctxSnapshotText() {
+        const w = windowIndices();
+        const pTxt = S.plat === "all" ? "全平台" : RAW.meta.platforms[Number(S.plat)];
+        const cTxt = S.city === "all" ? "全部城市" : S.city;
+        const oTxt = S.owner === "all" ? "全部负责人" : S.owner;
+        return `当前日期范围: ${RAW.dates[w.d0]} ~ ${RAW.dates[w.d1]} (${w.len}天)；全局筛选: ${pTxt} / ${cTxt} / ${oTxt}；剔除峰值日: ${S.noSpike ? "是" : "否"}；历史数据范围: ${RAW.meta.date_min} ~ ${RAW.meta.date_max} (${RAW.meta.days}天, ${RAW.meta.stores_count}店, ${RAW.meta.cities_count}城)；单店日均目标: ¥${S.rules.storeDailyTarget}`;
+      }
+
+      return { executeSpec, parseLocalIntent, buildLocalNarrative, compactEvidenceForLlm, ctxSnapshotText, resolveWindow, resolvePlat };
+    })();
+
+    // ==================== OpenAI 兼容大模型双模编排 ====================
+    const XdbAiLlm = (function () {
+      function apiUrl(base) {
+        const b = String(base || "").trim().replace(/\/+$/, "");
+        if (!b) return "";
+        return b.endsWith("/chat/completions") ? b : `${b}/chat/completions`;
+      }
+      function parseJsonLoose(txt) {
+        const s = String(txt || "").trim();
+        const m = s.match(/\{[\s\S]*\}/);
+        if (!m) return null;
+        try { return JSON.parse(m[0]); } catch (e) { return null; }
+      }
+      async function callChat(messages, opts) {
+        opts = opts || {};
+        const cfg = aiState.cfg;
+        const url = apiUrl(cfg.baseUrl);
+        if (!url || !cfg.apiKey) throw new Error("未配置 Base URL 或 API Key");
+        const body = {
+          model: cfg.model,
+          messages,
+          temperature: opts.temperature != null ? opts.temperature : 0.2,
+          stream: !!opts.stream,
+        };
+        if (opts.max_tokens) body.max_tokens = opts.max_tokens;
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.apiKey}` },
+          body: JSON.stringify(body),
+          signal: opts.signal,
+        });
+        if (!res.ok) {
+          let detail = "";
+          try { detail = (await res.text()).slice(0, 220); } catch (e) {}
+          throw new Error(`HTTP ${res.status}${detail ? " · " + detail : ""}`);
+        }
+        if (opts.stream && res.body && (res.headers.get("content-type") || "").includes("text/event-stream")) {
+          const reader = res.body.getReader();
+          const dec = new TextDecoder("utf-8");
+          let buf = "", full = "";
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            const lines = buf.split(/\r?\n/);
+            buf = lines.pop() || "";
+            for (const line of lines) {
+              const t = line.trim();
+              if (!t.startsWith("data:")) continue;
+              const payload = t.slice(5).trim();
+              if (!payload || payload === "[DONE]") continue;
+              try {
+                const j = JSON.parse(payload);
+                const d = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
+                if (d) { full += d; if (opts.onDelta) opts.onDelta(full); }
+              } catch (e) {}
+            }
+          }
+          return full;
+        }
+        const j = await res.json();
+        const txt = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || "";
+        if (opts.onDelta && txt) opts.onDelta(txt);
+        return txt;
+      }
+
+      async function testConnection() {
+        const t0 = performance.now();
+        const txt = await callChat([{ role: "user", content: "回复OK即可" }], { max_tokens: 12, stream: false, temperature: 0 });
+        return { ms: Math.round(performance.now() - t0), reply: txt.trim().slice(0, 30) };
+      }
+
+      async function planAndAnswer(question, callbacks) {
+        const signal = callbacks.signal;
+        const planSys = [
+          "你是「鲜东北经营指挥台 V6」的查询规划器。只输出严格 JSON，不要任何解释文字。",
+          "可用 dataset：stores_summary(门店经营汇总)、daily_detail(日度×门店×平台原子明细)、daily_trend(按日趋势)、platform_compare(三平台对比)、region_summary(城市或负责人汇总,group_by=city/owner)、profit_econ(30天盈亏明细/loss_only=true/sub=month月度损益)、promo(推广费明细/sub=daily按日)、products(畅销商品/sub=unmatched未匹配SKU)、channels(8端口子渠道与补贴)、anomalies(异常预警门店)、realtime(今日实时)、workbook_all(全量7表Excel)。",
+          "stores_summary 可选 filter:{metric,op(lt/lte/gt/gte),value}，metric 可用 net/dailyAvg/attain/growth/ord/ticket/gmv/netRate/refund/refRate/exp/vis/convV/convO/repRate/score/econNet30；platform 可填 0(美团)/1(淘宝)/2(京东)/\"all\"；date_from/date_to 格式 YYYY-MM-DD。",
+          "返回格式：{\"specs\":[{\"dataset\":\"stores_summary\"}],\"need_export\":false,\"export_format\":\"xlsx\"}（最多2条specs）",
+        ].join("\n");
+        const planTxt = await callChat([
+          { role: "system", content: planSys },
+          { role: "user", content: `${XdbAiEngine.ctxSnapshotText()}\n用户问题：${question}` },
+        ], { stream: false, temperature: 0, signal });
+
+        const planObj = parseJsonLoose(planTxt);
+        const fallback = XdbAiEngine.parseLocalIntent(question);
+        const specs = (planObj && Array.isArray(planObj.specs) && planObj.specs.length) ? planObj.specs.slice(0, 2) : [fallback.spec];
+        const wantExport = (planObj && typeof planObj.need_export === "boolean") ? (planObj.need_export || fallback.wantExport) : fallback.wantExport;
+        const exportFmt = (planObj && (planObj.export_format === "csv" || planObj.export_format === "xlsx")) ? planObj.export_format : fallback.exportFmt;
+
+        const results = specs.map((sp) => XdbAiEngine.executeSpec(sp));
+        if (callbacks.onResults) callbacks.onResults(results, wantExport, exportFmt);
+
+        const evidence = results.map((r) => XdbAiEngine.compactEvidenceForLlm(r)).join("\n\n");
+        const ansSys = [
+          "你是「鲜东北经营指挥台 V6」的数据分析助手（外卖连锁品牌，三平台：美团外卖/淘宝闪购/京东外卖）。",
+          "【红线】金额、单量、百分比必须严格引用下方【真实数据查询结果】，严禁编造或估算；京东外卖无退单字段不得写为0%；推断或建议请简洁务实、直接可执行。",
+          "用简洁中文 Markdown 回答，重点数字用 **加粗**，控制在清晰易读的篇幅；如已生成下载卡片，提示用户可直接点击下方按钮导出 Excel / CSV。",
+        ].join("\n");
+        const msgs = [{ role: "system", content: ansSys }];
+        aiState.history.slice(-4).forEach((m) => msgs.push({ role: m.role, content: m.content.slice(0, 600) }));
+        msgs.push({ role: "user", content: `用户问题：${question}\n\n【看板上下文】${XdbAiEngine.ctxSnapshotText()}\n\n【真实数据查询结果】\n${evidence}` });
+
+        const answer = await callChat(msgs, { stream: true, temperature: 0.25, signal, onDelta: callbacks.onDelta });
+        return { answer, results, wantExport, exportFmt };
+      }
+
+      return { callChat, testConnection, planAndAnswer };
+    })();
+
+    // ==================== AI 浮窗 UI 渲染与交互 ====================
+    function renderMiniMd(md) {
+      const safe = esc(md || "");
+      const lines = safe.split(/\r?\n/);
+      let out = "", inUl = false;
+      const closeUl = () => { if (inUl) { out += "</ul>"; inUl = false; } };
+      const inline = (s) => s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/`([^`]+)`/g, "<code>$1</code>");
+      for (const raw of lines) {
+        const t = raw.trim();
+        if (!t) { closeUl(); continue; }
+        if (/^[-•]\s+/.test(t)) {
+          if (!inUl) { out += "<ul>"; inUl = true; }
+          out += `<li>${inline(t.replace(/^[-•]\s+/, ""))}</li>`;
+        } else if (/^#{1,4}\s+/.test(t)) {
+          closeUl();
+          out += `<h4>${inline(t.replace(/^#{1,4}\s+/, ""))}</h4>`;
+        } else {
+          closeUl();
+          out += `<p>${inline(t)}</p>`;
+        }
+      }
+      closeUl();
+      return out || `<p>${safe}</p>`;
+    }
+
+    function syncAiCtx() {
+      const el = $("#aiCtxText");
+      if (!el || !RAW || !RAW.dates || !RAW.dates.length) return;
+      const w = windowIndices();
+      const pTxt = S.plat === "all" ? "全平台" : shortPlat(RAW.meta.platforms[Number(S.plat)]);
+      const cTxt = S.city === "all" ? "全城市" : S.city;
+      const oTxt = S.owner === "all" ? "" : ` · ${S.owner}`;
+      el.textContent = `视角：${RAW.dates[w.d0].slice(5)}~${RAW.dates[w.d1].slice(5)} · ${pTxt} · ${cTxt}${oTxt}`;
+    }
+
+    function syncAiModeUi() {
+      const llm = hasLlmKey();
+      const badge = $("#aiModeBadge");
+      const dot = $("#aiFabDot");
+      const foot = $("#aiFootMode");
+      if (badge) {
+        badge.textContent = llm ? `大模型 · ${aiState.cfg.model}` : "本地精准引擎";
+        badge.classList.toggle("llm", llm);
+      }
+      if (dot) dot.classList.toggle("llm", llm);
+      if (foot) foot.textContent = llm ? "AI 双模：真数查询 + 流式解读" : "本地真数零估算 · 可点右上齿轮接大模型";
+    }
+
+    function setAiSubPanel(which) {
+      aiState.subPanel = aiState.subPanel === which ? "" : which;
+      $("#aiExportHub").classList.toggle("open", aiState.subPanel === "exports");
+      $("#aiSettings").classList.toggle("open", aiState.subPanel === "settings");
+      $("#btnAiExports").classList.toggle("on", aiState.subPanel === "exports");
+      $("#btnAiSettings").classList.toggle("on", aiState.subPanel === "settings");
+      if (aiState.subPanel === "settings") fillSettingsForm();
+    }
+
+    function toggleAiPanel(force) {
+      aiState.open = typeof force === "boolean" ? force : !aiState.open;
+      const panel = $("#aiPanel");
+      panel.classList.toggle("open", aiState.open);
+      panel.setAttribute("aria-hidden", aiState.open ? "false" : "true");
+      $("#aiFab").classList.toggle("open", aiState.open);
+      if (aiState.open) {
+        syncAiCtx();
+        syncAiModeUi();
+        setTimeout(() => { const inp = $("#aiInput"); if (inp && window.innerWidth >= 640) inp.focus(); }, 180);
+      }
+    }
+
+    function buildExportCardHtml(res) {
+      const rid = "air_" + (aiState.seq++);
+      aiState.results.set(rid, res);
+      const isWb = res.dataset === "workbook_all";
+      const cols = (res.previewCols && res.previewCols.length)
+        ? res.columns.filter((c) => res.previewCols.includes(c.key))
+        : res.columns.slice(0, 8);
+      const pRows = (res.rows || []).slice(0, 8);
+      const tblHtml = pRows.length ? `
+        <div class="ai-tbl-wrap">
+          <table class="ai-mini-tbl">
+            <thead><tr>${cols.map((c) => `<th class="${c.fmt ? "r" : ""}">${esc(c.label)}</th>`).join("")}</tr></thead>
+            <tbody>${pRows.map((r) => `<tr>${cols.map((c) => `<td class="${c.fmt ? "r" : ""}">${esc(XdbExport.formatCellText(r[c.key], c.fmt, c.mask) || "—")}</td>`).join("")}</tr>`).join("")}</tbody>
+          </table>
+        </div>` : `<div style="padding:10px;font-size:12px;color:var(--ink-3);">当前筛选条件下没有匹配的数据行</div>`;
+
+      return `<div class="ai-data-card" data-rid="${rid}">
+        <div class="ai-data-head">
+          <span class="ai-data-title">${esc(res.title)}</span>
+          <span class="ai-data-sub">${esc(res.scope)}${res.rows.length > 8 ? ` · 预览前8/${res.rows.length}行` : ""}</span>
+        </div>
+        ${tblHtml}
+        <div class="ai-data-actions">
+          <button type="button" class="ai-btn-mini primary" data-exp-xlsx="${rid}">${isWb ? "下载 7表 Excel (.xlsx)" : "导出 Excel (.xlsx)"}</button>
+          ${isWb ? "" : `<button type="button" class="ai-btn-mini" data-exp-csv="${rid}">导出 CSV</button>`}
+          ${isWb || !res.rows.length ? "" : `<button type="button" class="ai-btn-mini" data-exp-copy="${rid}">复制表格</button>`}
+          ${res.openStoreIdx != null ? `<button type="button" class="ai-btn-mini" data-ai-open-store="${res.openStoreIdx}">打开单店穿透</button>` : ""}
+        </div>
+      </div>`;
+    }
+
+    function bindCardActions(container) {
+      $$("[data-exp-xlsx]", container).forEach((b) => b.addEventListener("click", () => {
+        const res = aiState.results.get(b.dataset.expXlsx); if (!res) return;
+        if (res.dataset === "workbook_all") XdbExport.exportXlsxSheets(res.filename, res.sheets);
+        else XdbExport.exportXlsxSheets(res.filename, [{ name: res.sheetName || res.title, columns: res.columns, rows: res.rows }]);
+      }));
+      $$("[data-exp-csv]", container).forEach((b) => b.addEventListener("click", () => {
+        const res = aiState.results.get(b.dataset.expCsv); if (!res) return;
+        XdbExport.exportCsvRows(res.filename, res.columns, res.rows);
+      }));
+      $$("[data-exp-copy]", container).forEach((b) => b.addEventListener("click", () => {
+        const res = aiState.results.get(b.dataset.expCopy); if (!res) return;
+        XdbExport.copyTsvRows(res.columns, res.rows);
+      }));
+      $$("[data-ai-open-store]", container).forEach((b) => b.addEventListener("click", () => {
+        openStore(Number(b.dataset.aiOpenStore));
+      }));
+    }
+
+    function renderWelcome() {
+      const box = $("#aiMsgs");
+      aiState.history = [];
+      aiState.results.clear();
+      const chips = [
+        "近7天品牌总盘表现如何？环比多少？",
+        "对比一下美团、淘宝、京东三平台",
+        "导出12月美团日均低于3000的门店 Excel",
+        "列出30天亏损门店及净利",
+        "当前有哪些 P0 异常预警门店？",
+        "最近畅销商品 Top 10 是哪些？",
+        "今日实时各平台卖了多少？",
+        "导出全量多 Sheet 经营报表 Excel",
+      ];
+      box.innerHTML = `<div class="ai-msg bot">
+        <div class="ai-bubble">
+          <p>你好！我是鲜东北看板内置的 <strong>AI 数据助手</strong>，已直接读取当前全量数据（${RAW ? `${RAW.meta.stores_count}店 · ${RAW.meta.days}天 · 截至 ${RAW.meta.date_max}` : "加载中"}）。</p>
+          <ul>
+            <li><strong>即问即答</strong>：排名、环比、盈亏、异常、单店穿透、三平台对比</li>
+            <li><strong>一键导出</strong>：说一句话或点右上角下载图标，导出标准 <strong>Excel (.xlsx)</strong> / CSV / 复制表格</li>
+            <li><strong>可选大模型</strong>：点右上角齿轮填入 DeepSeek / 千问 / 豆包等 API Key，解锁流式深度解读</li>
+          </ul>
+          <div class="ai-chips">${chips.map((c) => `<button type="button" class="ai-chip" data-q="${esc(c)}">${esc(c)}</button>`).join("")}</div>
+        </div>
+      </div>`;
+      $$("[data-q]", box).forEach((b) => b.addEventListener("click", () => sendAiMessage(b.dataset.q)));
+    }
+
+    function appendUserMsg(text) {
+      const div = document.createElement("div");
+      div.className = "ai-msg user";
+      div.innerHTML = `<div class="ai-bubble">${esc(text)}</div>`;
+      $("#aiMsgs").appendChild(div);
+      scrollAiBottom();
+    }
+    function scrollAiBottom() { const box = $("#aiMsgs"); box.scrollTop = box.scrollHeight; }
+
+    function setBusy(busy) {
+      aiState.busy = busy;
+      const btn = $("#btnAiSend");
+      btn.textContent = busy ? "停止" : "发送";
+      btn.classList.toggle("stop", busy);
+    }
+
+    async function sendAiMessage(rawText) {
+      const q = String(rawText != null ? rawText : $("#aiInput").value).trim();
+      if (!q || aiState.busy) return;
+      $("#aiInput").value = "";
+      $("#aiInput").style.height = "36px";
+      if (aiState.subPanel) setAiSubPanel("");
+
+      appendUserMsg(q);
+      const wrap = document.createElement("div");
+      wrap.className = "ai-msg bot";
+      const bubble = document.createElement("div");
+      bubble.className = "ai-bubble";
+      bubble.innerHTML = `<span class="ai-typing"><i></i><i></i><i></i> 正在检索看板真实数据…</span>`;
+      const cardsBox = document.createElement("div");
+      cardsBox.style.width = "100%";
+      cardsBox.style.display = "flex";
+      cardsBox.style.flexDirection = "column";
+      cardsBox.style.gap = "8px";
+      const metaLine = document.createElement("div");
+      metaLine.className = "ai-meta-line";
+      wrap.appendChild(bubble);
+      wrap.appendChild(cardsBox);
+      wrap.appendChild(metaLine);
+      $("#aiMsgs").appendChild(wrap);
+      scrollAiBottom();
+
+      const autoDownload = (res, fmt) => {
+        if (!res) return;
+        if (res.dataset === "workbook_all") XdbExport.exportXlsxSheets(res.filename, res.sheets);
+        else if (fmt === "csv") XdbExport.exportCsvRows(res.filename, res.columns, res.rows);
+        else XdbExport.exportXlsxSheets(res.filename, [{ name: res.sheetName || res.title, columns: res.columns, rows: res.rows }]);
+      };
+
+      const renderCards = (results) => {
+        cardsBox.innerHTML = results.map(buildExportCardHtml).join("");
+        bindCardActions(cardsBox);
+        scrollAiBottom();
+      };
+
+      const ac = new AbortController();
+      aiState.abortCtrl = ac;
+      setBusy(true);
+
+      if (hasLlmKey()) {
+        let localWarn = "";
+        try {
+          const out = await XdbAiLlm.planAndAnswer(q, {
+            signal: ac.signal,
+            onResults: (results, wantExport, exportFmt) => {
+              renderCards(results);
+              if (wantExport && results[0]) autoDownload(results[0], exportFmt);
+              bubble.innerHTML = `<span class="ai-typing"><i></i><i></i><i></i> 数据已提取，正在由 ${esc(aiState.cfg.model)} 深度解读…</span>`;
+            },
+            onDelta: (partial) => {
+              bubble.innerHTML = renderMiniMd(partial);
+              scrollAiBottom();
+            },
+          });
+          bubble.innerHTML = renderMiniMd(out.answer);
+          metaLine.textContent = `模式：大模型 (${aiState.cfg.model}) + 本地真数执行`;
+          aiState.history.push({ role: "user", content: q }, { role: "assistant", content: out.answer });
+        } catch (err) {
+          if (err && err.name === "AbortError") {
+            bubble.innerHTML = `<p style="color:var(--ink-3);">已停止生成。</p>`;
+          } else {
+            localWarn = `外部模型调用失败（${esc(err && err.message ? err.message : String(err))}），已自动切换为本地精准引擎结果：`;
+            const intent = XdbAiEngine.parseLocalIntent(q);
+            const res = XdbAiEngine.executeSpec(intent.spec);
+            const narr = XdbAiEngine.buildLocalNarrative(res, q);
+            bubble.innerHTML = `<div class="ai-warn-banner">${localWarn}</div>` + renderMiniMd(narr);
+            if (!cardsBox.innerHTML) renderCards([res]);
+            if (intent.wantExport) autoDownload(res, intent.exportFmt);
+            metaLine.textContent = "模式：本地精准引擎（自动降级）";
+          }
+        }
+      } else {
+        const intent = XdbAiEngine.parseLocalIntent(q);
+        const res = XdbAiEngine.executeSpec(intent.spec);
+        const narr = XdbAiEngine.buildLocalNarrative(res, q);
+        bubble.innerHTML = renderMiniMd(narr);
+        renderCards([res]);
+        if (intent.wantExport) {
+          autoDownload(res, intent.exportFmt);
+          metaLine.textContent = `模式：本地精准引擎 · 已自动导出 ${intent.exportFmt.toUpperCase()}`;
+        } else {
+          metaLine.textContent = "模式：本地精准引擎（所有数值均来自真实原子行）";
+        }
+        aiState.history.push({ role: "user", content: q }, { role: "assistant", content: narr });
+      }
+
+      aiState.abortCtrl = null;
+      setBusy(false);
+      scrollAiBottom();
+    }
+
+    function initExportHub() {
+      const items = [
+        { id: "workbook_all", name: "全量经营分析工作簿（7张表）", desc: "一键导出：门店汇总 + 日度明细 + 区域汇总 + 盈亏 + 推广 + 商品 + 异常预警", featured: true, xlsxOnly: true },
+        { id: "stores_summary", name: "门店经营汇总", desc: "含实收、日均、达成、环比、客单、退单、转化、净利、预警评级" },
+        { id: "daily_detail", name: "日度×门店×平台明细", desc: "全量原子行数据，适合透视表与二次分析" },
+        { id: "daily_trend", name: "按日经营趋势", desc: "每日全盘与三平台拆分实收、订单、转化" },
+        { id: "region_summary", name: "城市区域汇总", desc: "按城市聚合门店数、实收占比、店日均与预警数" },
+        { id: "profit_econ", name: "30天单店盈亏明细", desc: "毛利、推广、固定成本、净利、盈亏平衡单量" },
+        { id: "promo", name: "门店推广费与费率", desc: "美团/淘宝/京东三平台推广花费去重汇总" },
+        { id: "products", name: "畅销商品排行榜", desc: "全平台热卖 SKU 销量、销售额与分平台分布" },
+        { id: "anomalies", name: "异常预警门店清单", desc: "P0/P1/P2 全部异常门店与触发标签" },
+      ];
+      $("#aiExpGrid").innerHTML = items.map((it) => `
+        <div class="ai-exp-card${it.featured ? " featured" : ""}">
+          <div class="ai-exp-name">${esc(it.name)}</div>
+          <div class="ai-exp-desc">${esc(it.desc)}</div>
+          <div class="ai-exp-btns">
+            <button type="button" class="ai-btn-mini primary" data-hub-xlsx="${it.id}">${it.xlsxOnly ? "下载 .xlsx 工作簿" : "Excel (.xlsx)"}</button>
+            ${it.xlsxOnly ? "" : `<button type="button" class="ai-btn-mini" data-hub-csv="${it.id}">CSV</button>`}
+          </div>
+        </div>
+      `).join("");
+
+      const runHub = (id, fmt) => {
+        const rg = $("#aiExpRange").value;
+        const pl = $("#aiExpPlat").value;
+        const spec = { dataset: id, keep_all: true };
+        if (rg === "all" || rg === "month_last" || rg === "follow") spec.range = rg;
+        else spec.range = Number(rg);
+        if (pl !== "follow") spec.platform = pl === "all" ? "all" : Number(pl);
+        const res = XdbAiEngine.executeSpec(spec);
+        if (res.dataset === "workbook_all") XdbExport.exportXlsxSheets(res.filename, res.sheets);
+        else if (fmt === "csv") XdbExport.exportCsvRows(res.filename, res.columns, res.rows);
+        else XdbExport.exportXlsxSheets(res.filename, [{ name: res.sheetName || res.title, columns: res.columns, rows: res.rows }]);
+      };
+      $$("[data-hub-xlsx]", $("#aiExpGrid")).forEach((b) => b.addEventListener("click", () => runHub(b.dataset.hubXlsx, "xlsx")));
+      $$("[data-hub-csv]", $("#aiExpGrid")).forEach((b) => b.addEventListener("click", () => runHub(b.dataset.hubCsv, "csv")));
+    }
+
+    function fillSettingsForm() {
+      const c = aiState.cfg;
+      $("#aiBaseUrl").value = c.baseUrl || "";
+      $("#aiApiKey").value = c.apiKey || "";
+      $("#aiModel").value = c.model || "";
+      $$("#aiPresetRow .ai-preset-btn").forEach((b) => b.classList.toggle("on", b.dataset.preset === c.provider));
+    }
+    function initAiSettings() {
+      $("#aiPresetRow").innerHTML = AI_PRESETS.map((p) => `<button type="button" class="ai-preset-btn" data-preset="${p.id}">${esc(p.label)}</button>`).join("");
+      $$("#aiPresetRow .ai-preset-btn").forEach((b) => b.addEventListener("click", () => {
+        const p = AI_PRESETS.find((x) => x.id === b.dataset.preset); if (!p) return;
+        aiState.cfg.provider = p.id;
+        if (p.baseUrl) $("#aiBaseUrl").value = p.baseUrl;
+        if (p.model) $("#aiModel").value = p.model;
+        $$("#aiPresetRow .ai-preset-btn").forEach((x) => x.classList.toggle("on", x.dataset.preset === p.id));
+        $("#aiSetStatus").textContent = "";
+      }));
+      $("#btnAiToggleKey").addEventListener("click", () => {
+        const inp = $("#aiApiKey");
+        const isPw = inp.type === "password";
+        inp.type = isPw ? "text" : "password";
+        $("#btnAiToggleKey").textContent = isPw ? "隐藏" : "显示";
+      });
+      $("#btnAiSaveCfg").addEventListener("click", () => {
+        const baseUrl = $("#aiBaseUrl").value.trim();
+        const apiKey = $("#aiApiKey").value.trim();
+        const model = $("#aiModel").value.trim();
+        saveAiCfg({ baseUrl, apiKey, model });
+        const st = $("#aiSetStatus");
+        st.className = "ai-set-status ok";
+        st.textContent = apiKey ? `已保存并启用大模型：${model}（Key 仅存于本机浏览器）` : "已清空 Key，当前使用本地精准引擎";
+      });
+      $("#btnAiClearKey").addEventListener("click", () => {
+        $("#aiApiKey").value = "";
+        saveAiCfg({ apiKey: "" });
+        const st = $("#aiSetStatus");
+        st.className = "ai-set-status ok";
+        st.textContent = "已清除 API Key，已切回本地精准引擎。";
+      });
+      $("#btnAiTest").addEventListener("click", async () => {
+        saveAiCfg({ baseUrl: $("#aiBaseUrl").value.trim(), apiKey: $("#aiApiKey").value.trim(), model: $("#aiModel").value.trim() });
+        const st = $("#aiSetStatus");
+        st.className = "ai-set-status";
+        st.textContent = "正在测试连接…";
+        try {
+          const r = await XdbAiLlm.testConnection();
+          st.className = "ai-set-status ok";
+          st.textContent = `连接成功（${r.ms}ms）· 模型响应：${r.reply || "OK"}`;
+        } catch (e) {
+          st.className = "ai-set-status err";
+          st.textContent = `连接失败：${e && e.message ? e.message : String(e)}`;
+        }
+      });
+    }
+
+    function initAiUi() {
+      $("#aiFab").addEventListener("click", () => toggleAiPanel());
+      if ($("#btnAiTop")) $("#btnAiTop").addEventListener("click", () => toggleAiPanel());
+      if ($("#btnAiMobile")) $("#btnAiMobile").addEventListener("click", () => toggleAiPanel(true));
+      $("#btnAiClose").addEventListener("click", () => toggleAiPanel(false));
+      $("#btnAiWide").addEventListener("click", () => {
+        aiState.wide = !aiState.wide;
+        $("#aiPanel").classList.toggle("wide", aiState.wide);
+        $("#btnAiWide").classList.toggle("on", aiState.wide);
+      });
+      $("#btnAiClear").addEventListener("click", renderWelcome);
+      $("#btnAiExports").addEventListener("click", () => setAiSubPanel("exports"));
+      $("#btnAiExportClose").addEventListener("click", () => setAiSubPanel(""));
+      $("#btnAiSettings").addEventListener("click", () => setAiSubPanel("settings"));
+      $("#btnAiSetClose").addEventListener("click", () => setAiSubPanel(""));
+      $("#chkAiFollowFilter").addEventListener("change", (e) => { aiState.followFilter = e.target.checked; });
+      $("#btnAiSend").addEventListener("click", () => {
+        if (aiState.busy && aiState.abortCtrl) { aiState.abortCtrl.abort(); return; }
+        sendAiMessage();
+      });
+      $("#aiInput").addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAiMessage(); }
+      });
+      $("#aiInput").addEventListener("input", (e) => {
+        e.target.style.height = "36px";
+        e.target.style.height = Math.min(110, e.target.scrollHeight) + "px";
+      });
+      initExportHub();
+      initAiSettings();
+      syncAiModeUi();
+      renderWelcome();
+      syncAiCtx();
+    }
+
+    window.XdbExport = XdbExport;
+    window.XdbAiEngine = XdbAiEngine;
 
     syncControlsFromData();
     render();
+    initAiUi();
     if (location.protocol === "http:" || location.protocol === "https:") {
       fetch("./data/latest.json?t=" + Date.now(), { cache: "no-store" })
         .then((r) => (r.ok ? r.json() : null))
