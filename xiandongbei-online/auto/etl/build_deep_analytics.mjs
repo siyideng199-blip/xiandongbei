@@ -771,6 +771,20 @@ function computeDeepAnalysis(d) {
     groups.push(start === prev ? start : `${start}~${prev}`);
     return groups.join("、");
   };
+  const decMtSumS = decPromo.reduce((a, r) => a + (Number(r[1]) || 0), 0);
+  const decMtSumN = decPromo.reduce((a, r) => a + (Number(r[2]) || 0), 0);
+  const decMtRatio = decMtSumN > 0 ? decMtSumS / decMtSumN : null;
+  const promo_mt_partial_month =
+    decMtRatio != null && decMtRatio < 0.045
+      ? {
+          detected: true,
+          spend: r2(decMtSumS),
+          net: r2(decMtSumN),
+          ratio: r4(decMtRatio),
+          covered_note: "当前权威源仅含 2026-12-01~2026-12-13（¥39,970.17）；美团后台「账户流水」已改版为 4-sheet 无「推广费流水」格式，12-14~12-26 待从美团推广后台补导",
+        }
+      : { detected: false, spend: r2(decMtSumS), net: r2(decMtSumN), ratio: r4(decMtRatio), covered_note: "" };
+
   const data_anomalies_v7 = {
     promo_mt_low: {
       count: mtLowDays.length,
@@ -779,6 +793,7 @@ function computeDeepAnalysis(d) {
       baseline_ratio: r4(mtBaselineRatio),
       est_missing_spend: r2(mtEstMissing),
     },
+    promo_mt_partial_month,
     promo_tb_high: {
       count: tbHighDays.length,
       dates_range: fmtRange(tbHighDays.map((r) => r[0])),
