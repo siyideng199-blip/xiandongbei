@@ -868,7 +868,11 @@
       </div>
       <div class="ai-field">
         <label for="aiModel">Model 名称</label>
-        <input id="aiModel" type="text" placeholder="deepseek-chat" autocomplete="off" />
+        <div class="ai-field-row">
+          <input id="aiModel" type="text" placeholder="deepseek-chat / gemini-2.5-flash-lite" autocomplete="off" />
+          <button id="btnAiFetchModels" type="button" class="ai-btn-mini" style="flex-shrink:0;">拉取模型</button>
+        </div>
+        <select id="aiModelSelect" class="ctrl" style="display:none;width:100%;font-size:12px;padding:5px 8px;margin-top:4px;"></select>
       </div>
       <div class="ai-exp-btns">
         <button id="btnAiTest" type="button" class="ai-btn-mini">测试连接</button>
@@ -3784,6 +3788,7 @@
     const AI_CFG_KEY = "xdb_v6_ai_cfg";
     const AI_PRESETS = [
       { id: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+      { id: "gemini", label: "Google Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash-lite" },
       { id: "qwen", label: "通义千问", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
       { id: "doubao", label: "豆包方舟", baseUrl: "https://ark.cn-beijing.volces.com/api/v3", model: "doubao-1-5-pro-32k-250115" },
       { id: "silicon", label: "硅基流动", baseUrl: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-72B-Instruct" },
@@ -4935,10 +4940,18 @@
 
     // ==================== OpenAI 兼容大模型双模编排 ====================
     const XdbAiLlm = (function () {
+      function apiRoot(base) {
+        return String(base || "").trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
+      }
       function apiUrl(base) {
-        const b = String(base || "").trim().replace(/\/+$/, "");
-        if (!b) return "";
-        return b.endsWith("/chat/completions") ? b : `${b}/chat/completions`;
+        const b = apiRoot(base);
+        return b ? `${b}/chat/completions` : "";
+      }
+      function normModelId(model, base) {
+        let m = String(model || "").trim();
+        const b = String(base || "").trim().toLowerCase();
+        if (m.startsWith("models/") && b.includes("/openai")) m = m.slice(7);
+        return m;
       }
       function parseJsonLoose(txt) {
         const s = String(txt || "").trim();
@@ -4946,13 +4959,78 @@
         if (!m) return null;
         try { return JSON.parse(m[0]); } catch (e) { return null; }
       }
+      async function fetchModels() {
+        const cfg = aiState.cfg;
+        const root = apiRoot(cfg.baseUrl);
+        if (!root || !cfg.apiKey) throw new Error("请先填写 Base URL 和 API Key");
+        const isGoogle = root.toLowerCase().includes("generativelanguage.googleapis.com");
+        const tryOpenAi = async () => {
+          const res = await fetch(`${root}/models`, {
+            method: "GET",
+            headers: { Authorization: `Bearer ${cfg.apiKey}` },
+          });
+          if (!res.ok) {
+            let detail = "";
+            try { detail = (await res.text()).slice(0, 180); } catch (e) {}
+            throw new Error(`HTTP ${res.status}${detail ? " · " + detail : ""}`);
+          }
+          const j = await res.json();
+          if (Array.isArray(j.data)) {
+            return j.data
+              .map((x) => String((x && x.id) || "").replace(/^models\//, "").trim())
+              .filter((id) => id && !/(embedding|imagen|veo|tts|whisper|aqa|babbage|davinci|moderation|dall-e)/i.test(id));
+          }
+          if (Array.isArray(j.models)) {
+            return j.models
+              .filter((x) => !x.supportedGenerationMethods || x.supportedGenerationMethods.includes("generateContent"))
+              .map((x) => String((x && x.name) || "").replace(/^models\//, "").trim())
+              .filter(Boolean);
+          }
+          return [];
+        };
+        const tryGoogleNative = async () => {
+          const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cfg.apiKey)}`);
+          if (!res.ok) {
+            let detail = "";
+            try { detail = (await res.text()).slice(0, 180); } catch (e) {}
+            throw new Error(`HTTP ${res.status}${detail ? " · " + detail : ""}`);
+          }
+          const j = await res.json();
+          return (Array.isArray(j.models) ? j.models : [])
+            .filter((x) => Array.isArray(x.supportedGenerationMethods) && x.supportedGenerationMethods.includes("generateContent"))
+            .map((x) => String((x && x.name) || "").replace(/^models\//, "").trim())
+            .filter((id) => id && !/(embedding|imagen|veo|tts|aqa)/i.test(id));
+        };
+        let list = [];
+        try {
+          list = await tryOpenAi();
+        } catch (err) {
+          if (isGoogle) list = await tryGoogleNative();
+          else throw err;
+        }
+        if (isGoogle && !list.length) {
+          try { list = await tryGoogleNative(); } catch (e) {}
+        }
+        const uniq = [...new Set(list)];
+        const rank = (id) => {
+          const s = id.toLowerCase();
+          if (/flash-lite/.test(s)) return 0;
+          if (/flash/.test(s)) return 1;
+          if (/pro/.test(s)) return 2;
+          if (/chat/.test(s)) return 3;
+          return 4;
+        };
+        uniq.sort((a, b) => (rank(a) - rank(b)) || a.localeCompare(b));
+        return uniq;
+      }
       async function callChat(messages, opts) {
         opts = opts || {};
         const cfg = aiState.cfg;
         const url = apiUrl(cfg.baseUrl);
         if (!url || !cfg.apiKey) throw new Error("未配置 Base URL 或 API Key");
+        const modelId = normModelId(cfg.model, cfg.baseUrl);
         const body = {
-          model: cfg.model,
+          model: modelId,
           messages,
           temperature: opts.temperature != null ? opts.temperature : 0.2,
           stream: !!opts.stream,
@@ -4967,7 +5045,8 @@
         if (!res.ok) {
           let detail = "";
           try { detail = (await res.text()).slice(0, 220); } catch (e) {}
-          throw new Error(`HTTP ${res.status}${detail ? " · " + detail : ""}`);
+          const hint = res.status === 404 ? "（模型名不存在，可点上方“拉取模型”一键选择）" : "";
+          throw new Error(`HTTP ${res.status}${detail ? " · " + detail : ""}${hint}`);
         }
         if (opts.stream && res.body && (res.headers.get("content-type") || "").includes("text/event-stream")) {
           const reader = res.body.getReader();
@@ -5001,7 +5080,7 @@
 
       async function testConnection() {
         const t0 = performance.now();
-        const txt = await callChat([{ role: "user", content: "回复OK即可" }], { max_tokens: 12, stream: false, temperature: 0 });
+        const txt = await callChat([{ role: "user", content: "回复OK即可" }], { max_tokens: 128, stream: false, temperature: 0 });
         return { ms: Math.round(performance.now() - t0), reply: txt.trim().slice(0, 30) };
       }
 
@@ -5041,7 +5120,7 @@
         return { answer, results, wantExport, exportFmt };
       }
 
-      return { callChat, testConnection, planAndAnswer };
+      return { callChat, fetchModels, testConnection, planAndAnswer };
     })();
 
     // ==================== AI 浮窗 UI 渲染与交互 ====================
@@ -5368,11 +5447,52 @@
       $("#btnAiSaveCfg").addEventListener("click", () => {
         const baseUrl = $("#aiBaseUrl").value.trim();
         const apiKey = $("#aiApiKey").value.trim();
-        const model = $("#aiModel").value.trim();
+        const model = $("#aiModel").value.trim().replace(/^models\//, "");
+        $("#aiModel").value = model;
         saveAiCfg({ baseUrl, apiKey, model });
         const st = $("#aiSetStatus");
         st.className = "ai-set-status ok";
         st.textContent = apiKey ? `已保存并启用大模型：${model}（Key 仅存于本机浏览器）` : "已清空 Key，当前使用本地精准引擎";
+      });
+      $("#aiModelSelect").addEventListener("change", () => {
+        const val = $("#aiModelSelect").value;
+        if (val) $("#aiModel").value = val;
+      });
+      $("#btnAiFetchModels").addEventListener("click", async () => {
+        const baseUrl = $("#aiBaseUrl").value.trim();
+        const apiKey = $("#aiApiKey").value.trim();
+        saveAiCfg({ baseUrl, apiKey, model: $("#aiModel").value.trim() });
+        const st = $("#aiSetStatus");
+        const sel = $("#aiModelSelect");
+        const btn = $("#btnAiFetchModels");
+        btn.disabled = true;
+        st.className = "ai-set-status";
+        st.textContent = "正在拉取可用模型列表…";
+        try {
+          const list = await XdbAiLlm.fetchModels();
+          if (!list.length) {
+            sel.style.display = "none";
+            st.className = "ai-set-status err";
+            st.textContent = "未拉取到可用对话模型，请检查 Base URL 或 API Key。";
+          } else {
+            const cur = $("#aiModel").value.trim().replace(/^models\//, "");
+            sel.innerHTML = `<option value="">-- 请选择模型（共 ${list.length} 个）--</option>` +
+              list.map((id) => `<option value="${esc(id)}"${id === cur ? " selected" : ""}>${esc(id)}</option>`).join("");
+            sel.style.display = "block";
+            if (!list.includes(cur)) {
+              $("#aiModel").value = list[0];
+              sel.value = list[0];
+            }
+            st.className = "ai-set-status ok";
+            st.textContent = `已拉取 ${list.length} 个可用模型，请选择后点「保存并启用」。`;
+          }
+        } catch (e) {
+          sel.style.display = "none";
+          st.className = "ai-set-status err";
+          st.textContent = `拉取模型失败：${e && e.message ? e.message : String(e)}`;
+        } finally {
+          btn.disabled = false;
+        }
       });
       $("#btnAiClearKey").addEventListener("click", () => {
         $("#aiApiKey").value = "";
