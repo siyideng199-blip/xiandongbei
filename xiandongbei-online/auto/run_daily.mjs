@@ -246,6 +246,15 @@ async function main() {
     try {
       execFileSync(py, pyArgs, { stdio: "inherit" });
       if (fs.existsSync(summaryPath)) etlSummary = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
+      const calScript = path.join(__dirname, "etl", "calibrate_mt_promo.py");
+      if (fs.existsSync(calScript)) {
+        try {
+          console.log("\n[ETL] 正在按美团账户流水独立校准 12 月推广费...");
+          execFileSync(py, [calScript, "--json", path.join(ONLINE_DIR, "data", "latest.json")], { stdio: "inherit" });
+        } catch (ce) {
+          console.warn("[ETL][WARN] 美团推广费校准跳过（不阻塞发布）:", ce.message);
+        }
+      }
       try {
         console.log("\n[ETL] 正在生成 V6.5 深度经营分析预计算节点...");
         execFileSync(

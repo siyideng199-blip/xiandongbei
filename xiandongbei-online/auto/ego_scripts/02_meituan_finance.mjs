@@ -53,12 +53,14 @@ async function main() {
     await sleep(3000);
     await dismissPopups(p, log);
 
-    // 点「账户流水」
+    // 点「账户流水」（实际为 <a href="javascript:;"> 节点，并校验「明细类型」筛选行消失）
     await p.evaluate(() => {
-      const el = [...document.querySelectorAll("[role='tab'], div, button, span")].find((n) => n.children.length === 0 && (n.innerText || "").trim() === "账户流水" && n.getBoundingClientRect().width > 0);
+      const el = [...document.querySelectorAll("a, [role='tab'], div, button, span")].find((n) => (n.innerText || "").trim() === "账户流水" && n.getBoundingClientRect().width > 0);
       if (el) el.click();
     });
     await sleep(1000);
+    const hasDetailType = await p.evaluate(() => [...document.querySelectorAll("div, span, label")].some((n) => (n.innerText || "").trim() === "明细类型" && n.getBoundingClientRect().width > 0));
+    if (hasDetailType) throw new Error("切换「账户流水」标签失败：页面仍显示「明细类型」（门店账单）");
 
     // 按 SOP 使用 input.roo-input >> nth=0 / nth=1 填起止日期
     if (typeof p.fill === "function") {
