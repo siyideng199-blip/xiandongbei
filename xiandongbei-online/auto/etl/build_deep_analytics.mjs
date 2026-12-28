@@ -810,10 +810,434 @@ function computeDeepAnalysis(d) {
     unmapped_port_stores,
   };
 
+  // ---------- 9. sentiment_lab (V7.0 口碑/食安/履约情绪深度诊断) ----------
+  const scoreKeys = d.score_keys || [];
+  const skIdx = new Map(scoreKeys.map((k, i) => [k, i]));
+  const periodOf = (dt) => {
+    if (dt < "2026-11-01") return "10月";
+    if (dt < "2026-12-01") return "11月";
+    if (dt < "2026-12-22") return "12月冬至前";
+    return "12月冬至后";
+  };
+  const trackedKeys = [
+    "meituan_exp_score", "product_quality_score", "service_exp_score",
+    "food_safety_neg_feedback_rate", "msg_reply_rate",
+    "taobao_shop_score", "tb_good_rate_30", "tb_bad_rate_30",
+    "tb_quality_rate_30", "tb_bad_reply_rate_30",
+  ];
+  const pctKeys = new Set([
+    "food_safety_neg_feedback_rate", "msg_reply_rate",
+    "tb_good_rate_30", "tb_bad_rate_30", "tb_quality_rate_30", "tb_bad_reply_rate_30",
+  ]);
+  const perOrder = ["10月", "11月", "12月冬至前", "12月冬至后"];
+  const perAcc = new Map(perOrder.map((p) => [p, new Map(trackedKeys.map((k) => [k, [0, 0]]))]));
+  const dayScAcc = new Map();
+
+  for (const ex of dailyExt) {
+    const dt = dates[ex[0]];
+    if (!dt) continue;
+    const sc = ex[10] || {};
+    const pk = periodOf(dt);
+    const pBucket = perAcc.get(pk);
+    let dBucket = dayScAcc.get(dt);
+    if (!dBucket) { dBucket = {}; dayScAcc.set(dt, dBucket); }
+    for (const [kStr, pair] of Object.entries(sc)) {
+      const kName = scoreKeys[Number(kStr)];
+      if (!kName || !Array.isArray(pair) || !pair[1]) continue;
+      if (pBucket && pBucket.has(kName)) {
+        const cur = pBucket.get(kName);
+        cur[0] += Number(pair[0]) || 0;
+        cur[1] += Number(pair[1]) || 0;
+      }
+      if (["meituan_exp_score", "taobao_shop_score", "food_safety_neg_feedback_rate", "tb_bad_rate_30", "tb_quality_rate_30"].includes(kName)) {
+        const curD = dBucket[kName] || [0, 0];
+        curD[0] += Number(pair[0]) || 0;
+        curD[1] += Number(pair[1]) || 0;
+        dBucket[kName] = curD;
+      }
+    }
+  }
+
+  const period_compare = perOrder.map((p) => {
+    const pBucket = perAcc.get(p);
+    const rec = { period: p };
+    for (const k of trackedKeys) {
+      const [sum, cnt] = pBucket.get(k);
+      if (!cnt) rec[k] = null;
+      else rec[k] = pctKeys.has(k) ? r2((sum / cnt) * 100) : r2(sum / cnt);
+    }
+    return rec;
+  });
+
+  const preRec = period_compare.find((x) => x.period === "12月冬至前") || {};
+  const postRec = period_compare.find((x) => x.period === "12月冬至后") || {};
+  const solstice_delta = {};
+  for (const k of trackedKeys) {
+    solstice_delta[k] = preRec[k] != null && postRec[k] != null ? r2(postRec[k] - preRec[k]) : null;
+  }
+
+  const avgOf = (b, k, scale = 1) => (b && b[k] && b[k][1] > 0 ? r2((b[k][0] / b[k][1]) * scale) : null);
+  const daily_trend = dates.map((dt) => {
+    const b = dayScAcc.get(dt);
+    return [
+      dt,
+      avgOf(b, "meituan_exp_score", 1),
+      avgOf(b, "taobao_shop_score", 1),
+      avgOf(b, "food_safety_neg_feedback_rate", 100),
+      avgOf(b, "tb_bad_rate_30", 100),
+      avgOf(b, "tb_quality_rate_30", 100),
+    ];
+  });
+
+  // Per-store Dec pre/post sentiment & customer mix
+  const stPre = new Map(), stPost = new Map();
+  for (const r of rows) {
+    const dt = dates[r[0]];
+    if (!dt || !dt.startsWith("2026-12")) continue;
+    const isPre = dt < "2026-12-22";
+    const map = isPre ? stPre : stPost;
+    const b = map.get(r[1]) || { mt: [], tb: [], net: 0, ord: 0, ref: 0, newc: 0, repc: 0, days: new Set() };
+    b.net += Number(r[3]) || 0;
+    b.ord += Number(r[6]) || 0;
+    if (r[7] != null) b.ref += Number(r[7]) || 0;
+    b.newc += Number(r[10]) || 0;
+    b.repc += Number(r[11]) || 0;
+    if ((Number(r[3]) || 0) > 0 || (Number(r[6]) || 0) > 0) b.days.add(r[0]);
+    if (r[13] != null) {
+      if (r[2] === 0) b.mt.push(Number(r[13]));
+      else if (r[2] === 1) b.tb.push(Number(r[13]));
+    }
+    map.set(r[1], b);
+  }
+  const mean = (arr) => (arr && arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null);
+  const storeExp = d.store_exp || {};
+  const opsByStore = (d.raw_audit && d.raw_audit.ops_health && d.raw_audit.ops_health.by_store) || {};
+
+  const storeDecStats = [];
+  const solsticeCrashList = [];
+  const healthList = [];
+
+  for (const s of stores) {
+    const pre = stPre.get(s.i) || { mt: [], tb: [], net: 0, ord: 0, ref: 0, newc: 0, repc: 0, days: new Set() };
+    const post = stPost.get(s.i) || { mt: [], tb: [], net: 0, ord: 0, ref: 0, newc: 0, repc: 0, days: new Set() };
+    const allDays = new Set([...pre.days, ...post.days]).size;
+    const totNet = pre.net + post.net;
+    const totCust = pre.newc + pre.repc + post.newc + post.repc;
+    const repShare = totCust > 0 ? ((pre.repc + post.repc) / totCust) * 100 : null;
+    const se = storeExp[String(s.i)] || {};
+    const ec = econMap.get(s.name) || {};
+    const oh = opsByStore[s.name] || {};
+
+    const mtPre = mean(pre.mt), mtPost = mean(post.mt);
+    const tbPre = mean(pre.tb), tbPost = mean(post.tb);
+    const mtDrop = mtPre != null && mtPost != null ? mtPost - mtPre : null;
+
+    if (mtDrop != null && mtDrop < 0) {
+      solsticeCrashList.push({
+        name: s.name,
+        owner: s.owner || "未分配",
+        city: s.city || "未标注",
+        mt_pre: r2(mtPre),
+        mt_post: r2(mtPost),
+        mt_drop: r2(mtDrop),
+        tb_pre: r2(tbPre),
+        tb_post: r2(tbPost),
+        post_ref: post.ref,
+        post_ord: post.ord,
+      });
+    }
+
+    if (allDays >= 10 && se.mtScore != null) {
+      storeDecStats.push({
+        name: s.name,
+        mtScore: Number(se.mtScore),
+        fsRatePct: se.fsRate != null ? Number(se.fsRate) * 100 : null,
+        avgDay: totNet / allDays,
+        repSharePct: repShare,
+        unitNet: ec.unitNet != null ? Number(ec.unitNet) : null,
+      });
+    }
+
+    if (allDays >= 5) {
+      let score = 100;
+      const mtSc = se.mtScore != null ? Number(se.mtScore) : null;
+      const tbSc = se.tbScore != null ? Number(se.tbScore) : null;
+      const fsR = se.fsRate != null ? Number(se.fsRate) : 0;
+      const tbBad = se.tbBadRate != null ? Number(se.tbBadRate) : 0;
+      const closeH = (Number(oh.tb_close_min) || 0) / 60;
+      const toRate = Number(oh.tb_timeout_rate) || 0;
+      const merCancel = (Number(oh.mt_mer_cancel) || 0) + (Number(oh.tb_mer_cancel) || 0);
+      const jdOntime = oh.jd_ontime != null ? Number(oh.jd_ontime) : null;
+
+      if (mtSc != null && mtSc < 4.75) score -= Math.min(25, (4.75 - mtSc) * 45);
+      if (tbSc != null && tbSc < 4.75) score -= Math.min(20, (4.75 - tbSc) * 35);
+      score -= Math.min(20, fsR * 250);
+      score -= Math.min(15, tbBad * 300);
+      score -= Math.min(15, closeH * 0.25);
+      score -= Math.min(15, toRate * 40);
+      score -= Math.min(12, merCancel * 0.15);
+      if (jdOntime != null && (Number(oh.jd_ord) || 0) >= 20 && jdOntime < 90) score -= Math.min(15, (90 - jdOntime) * 0.4);
+      score = Math.max(0, Math.min(100, score));
+
+      const hs = r1(score);
+      if (mtSc != null || tbSc != null) {
+        healthList.push({
+          name: s.name,
+          owner: s.owner || "未分配",
+          city: s.city || "未标注",
+          health_score: hs,
+          mt_score: r2(mtSc),
+          tb_score: r2(tbSc),
+          fs_rate_pct: se.fsRate != null ? r2(fsR * 100) : null,
+          tb_bad_pct: se.tbBadRate != null ? r2(tbBad * 100) : null,
+          close_h: r1(closeH),
+          timeout_pct: r1(toRate * 100),
+          mer_cancel: merCancel,
+          jd_ontime: (Number(oh.jd_ord) || 0) >= 20 && jdOntime != null ? r1(jdOntime) : null,
+          mt_drop: r2(mtDrop),
+        });
+      }
+
+      if (store_deep[s.name]) {
+        store_deep[s.name].health_score = (mtSc != null || tbSc != null) ? hs : null;
+        store_deep[s.name].solstice_mt_drop = r2(mtDrop);
+      }
+    }
+  }
+
+  storeDecStats.sort((a, b) => b.mtScore - a.mtScore);
+  const tSize = Math.floor(storeDecStats.length / 3);
+  const tierGroups = [
+    ["高口碑 Top 1/3", storeDecStats.slice(0, tSize)],
+    ["中口碑 Mid 1/3", storeDecStats.slice(tSize, tSize * 2)],
+    ["低口碑 Bot 1/3", storeDecStats.slice(tSize * 2)],
+  ];
+  const tiers_profit_corr = tierGroups.map(([label, arr]) => ({
+    label,
+    count: arr.length,
+    avg_mt_score: r2(mean(arr.map((x) => x.mtScore))),
+    avg_day_rev: r1(mean(arr.map((x) => x.avgDay))),
+    avg_rep_share_pct: r1(mean(arr.filter((x) => x.repSharePct != null).map((x) => x.repSharePct))),
+    avg_fs_rate_pct: r2(mean(arr.filter((x) => x.fsRatePct != null).map((x) => x.fsRatePct))),
+    avg_unit_net: r2(mean(arr.filter((x) => x.unitNet != null).map((x) => x.unitNet))),
+  }));
+
+  solsticeCrashList.sort((a, b) => a.mt_drop - b.mt_drop);
+  healthList.sort((a, b) => a.health_score - b.health_score);
+
+  const sentiment_lab = {
+    period_compare,
+    solstice_delta,
+    daily_trend,
+    tiers_profit_corr,
+    solstice_crash_top: solsticeCrashList.slice(0, 12),
+    store_health: {
+      avg_score: r1(mean(healthList.map((x) => x.health_score))),
+      risk_count: healthList.filter((x) => x.health_score < 65).length,
+      worst_12: healthList.slice(0, 12),
+      best_8: [...healthList].sort((a, b) => b.health_score - a.health_score).slice(0, 8),
+    },
+  };
+
+  // ---------- 10. promo_roi_v7 (V7.0 校准后三平台推广 ROI & 风控) ----------
+  const dec_daily_ratios = decPromo.map((r, i) => {
+    const dt = r[0];
+    const mtS = Number(r[1]) || 0, mtN = Number(r[2]) || 0;
+    const tbS = Number(r[3]) || 0, tbN = Number(r[4]) || 0;
+    const jdS = Number(r[5]) || 0, jdN = Number(r[6]) || 0;
+    const win = decPromo.slice(Math.max(0, i - 6), i + 1);
+    const wMtS = win.reduce((a, x) => a + (Number(x[1]) || 0), 0);
+    const wMtN = win.reduce((a, x) => a + (Number(x[2]) || 0), 0);
+    return [
+      dt,
+      mtN > 0 ? r2((mtS / mtN) * 100) : null,
+      wMtN > 0 ? r2((wMtS / wMtN) * 100) : null,
+      tbN > 0 ? r2((tbS / tbN) * 100) : null,
+      jdN > 0 ? r2((jdS / jdN) * 100) : null,
+      r2(mtS), r2(tbS), r2(jdS),
+    ];
+  });
+
+  const d22 = decPromo.find((r) => r[0] === "2026-12-22");
+  const d23 = decPromo.find((r) => r[0] === "2026-12-23");
+  const t1MtS = (Number(d22?.[1]) || 0) + (Number(d23?.[1]) || 0);
+  const t1MtN = (Number(d22?.[2]) || 0) + (Number(d23?.[2]) || 0);
+  const solstice_mt_t1 = {
+    d22_spend: r2(Number(d22?.[1]) || 0),
+    d22_net: r2(Number(d22?.[2]) || 0),
+    d23_spend: r2(Number(d23?.[1]) || 0),
+    d23_net: r2(Number(d23?.[2]) || 0),
+    combined_spend: r2(t1MtS),
+    combined_net: r2(t1MtN),
+    combined_ratio_pct: t1MtN > 0 ? r2((t1MtS / t1MtN) * 100) : null,
+  };
+
+  const tbBal = (d.raw_audit && d.raw_audit.promo_deep && d.raw_audit.promo_deep.tb_balance) || {};
+  const tb_surge_and_runway = {
+    surge_dates: data_anomalies_v7.promo_tb_high.dates_range,
+    surge_days: data_anomalies_v7.promo_tb_high.count,
+    surge_avg_pct: data_anomalies_v7.promo_tb_high.avg_ratio != null ? r2(data_anomalies_v7.promo_tb_high.avg_ratio * 100) : null,
+    baseline_pct: data_anomalies_v7.promo_tb_high.baseline_ratio != null ? r2(data_anomalies_v7.promo_tb_high.baseline_ratio * 100) : null,
+    excess_spend: r2(data_anomalies_v7.promo_tb_high.est_excess_spend || 0),
+    total_balance: r2(Number(tbBal.total_balance) || 0),
+    zero_count: Number(tbBal.zero_count) || 0,
+    low_runway_count: Number(tbBal.low_runway_count) || 0,
+    zero_or_low_alerts: (tbBal.alerts || []).slice(0, 8).map((a) => ({
+      name: a.name,
+      balance: r2(Number(a.balance) || 0),
+      daily_spend: r2(Number(a.daily_spend) || 0),
+      runway_days: r1(Number(a.runway_days) || 0),
+    })),
+  };
+
+  const promoStores = (d.promo && d.promo.stores) || [];
+  const high_burn_stores = [];
+  const scale_candidates = [];
+  for (const ps of promoStores) {
+    const ec = econMap.get(ps.name);
+    const stMeta = stByName.get(ps.name);
+    if (!ec || !stMeta) continue;
+    const se = storeExp[String(stMeta.i)] || {};
+    const ratio = ps.ratio != null ? Number(ps.ratio) : null;
+    const spend = Number(ps.spend) || 0;
+    const unitNet = Number(ec.unitNet) || 0;
+    const net = Number(ec.net) || 0;
+    const mtSc = se.mtScore != null ? Number(se.mtScore) : null;
+    if (spend >= 3000 && ratio != null && ratio >= 0.115 && ratio <= 0.50 && (unitNet < 1.2 || net < 0)) {
+      high_burn_stores.push({
+        name: ps.name,
+        owner: stMeta.owner || "未分配",
+        spend: r2(spend),
+        ratio_pct: r2(ratio * 100),
+        unit_net: r2(unitNet),
+        net: r2(net),
+        mt_score: r2(mtSc),
+      });
+    }
+    if (ratio != null && ratio <= 0.095 && unitNet >= 2.2 && (mtSc != null && mtSc >= 4.55) && spend >= 500) {
+      scale_candidates.push({
+        name: ps.name,
+        owner: stMeta.owner || "未分配",
+        spend: r2(spend),
+        ratio_pct: r2(ratio * 100),
+        unit_net: r2(unitNet),
+        net: r2(net),
+        mt_score: r2(mtSc),
+      });
+    }
+  }
+  high_burn_stores.sort((a, b) => b.ratio_pct - a.ratio_pct);
+  scale_candidates.sort((a, b) => b.unit_net - a.unit_net);
+
+  const promo_roi_v7 = {
+    mt_dec_caliber: (d.promo && d.promo.mt_dec_caliber) || null,
+    dec_daily_ratios,
+    solstice_mt_t1,
+    tb_surge_and_runway,
+    high_burn_stores: high_burn_stores.slice(0, 10),
+    scale_candidates: scale_candidates.slice(0, 10),
+  };
+
+  // ---------- 11. action_playbook (V7.0 P0/P1/P2 止血与增利作战台) ----------
+  const ohSum = (d.raw_audit && d.raw_audit.ops_health && d.raw_audit.ops_health.summary) || {};
+  const ohTopClose = (d.raw_audit && d.raw_audit.ops_health && d.raw_audit.ops_health.top_close) || [];
+  const ohTopCancel = (d.raw_audit && d.raw_audit.ops_health && d.raw_audit.ops_health.top_mer_cancel) || [];
+  const ohTopJd = (d.raw_audit && d.raw_audit.ops_health && d.raw_audit.ops_health.top_jd_risk) || [];
+  const mtDecRatioPct = decMtSumN > 0 ? r2((decMtSumS / decMtSumN) * 100) : null;
+  const fsPre = preRec.food_safety_neg_feedback_rate;
+  const fsPost = postRec.food_safety_neg_feedback_rate;
+  const insMonthlyEst = r2((Number(hf.insurance_total) || 0) * (30 / Math.max(1, m12Days)));
+  const topBotNet = tiers_profit_corr[2]?.avg_unit_net;
+  const topHighNet = tiers_profit_corr[0]?.avg_unit_net;
+
+  const action_playbook = [
+    {
+      priority: "P0",
+      tag: "口碑与食安",
+      title: "冬至后食安负反馈翻倍急救",
+      metric_badge: `${fsPre ?? "—"}% → ${fsPost ?? "—"}%`,
+      est_monthly_gain_yuan: null,
+      summary: `12-22后美团食安负反馈率翻倍、服务体验分下降 ${solstice_delta.service_exp_score ?? "—"} 分；高低口碑门店单均净利相差 ${topHighNet != null && topBotNet != null ? `¥${(topHighNet - topBotNet).toFixed(2)}/单` : "显著"}。`,
+      steps: [
+        "督导 48h 内复盘冬至高峰异物/未熟/漏餐差评，强化封口贴与出餐复核 SOP",
+        "对滑坡 Top 店实行 7 天日检，食安率降回 2.5% 以下前控制爆量活动",
+      ],
+      targets: solsticeCrashList.slice(0, 4).map((x) => ({ name: x.name, note: `美团${x.mt_drop}` })),
+    },
+    {
+      priority: "P0",
+      tag: "推广风控",
+      title: "淘宝 12-26~27 异常暴烧 & 断流止血",
+      metric_badge: `费率 ${tb_surge_and_runway.surge_avg_pct ?? "—"}% · ${tb_surge_and_runway.zero_count}店零余额`,
+      est_monthly_gain_yuan: r2((tb_surge_and_runway.excess_spend || 0) * 6),
+      summary: `淘宝连续2日推广费率冲高至 ${tb_surge_and_runway.surge_avg_pct}%（超基准约 ¥${Math.round(tb_surge_and_runway.excess_spend)}），同时 ${tb_surge_and_runway.zero_count} 店零余额停投、${tb_surge_and_runway.low_runway_count} 店续航不足。`,
+      steps: [
+        "立即核查单日消耗翻倍计划的出价上限与智能托管开关，锁死日预算封顶 ≤13%",
+        "优先给高毛利零余额老店小额补充（≥¥500/店），停掉低效烧钱计划",
+      ],
+      targets: (tb_surge_and_runway.zero_or_low_alerts || []).slice(0, 4).map((x) => ({ name: x.name, note: `余¥${Math.round(x.balance)}` })),
+    },
+    {
+      priority: "P0",
+      tag: "履约堵漏",
+      title: "异常闭店、缺货与商责取消专项治理",
+      metric_badge: `闭店 ${Math.round(Number(ohSum.tb_abnormal_close_h) || 0)}h · 缺货 ${ohSum.tb_stockout_items || 0}次`,
+      est_monthly_gain_yuan: r2((Number(ohSum.tb_abnormal_close_h) || 0) * 35),
+      summary: `淘宝累计异常闭店 ${r1(Number(ohSum.tb_abnormal_close_h) || 0)}h、商责取消 ${((Number(ohSum.mt_mer_cancel) || 0) + (Number(ohSum.tb_mer_cancel) || 0))} 单、缺货 ${ohSum.tb_stockout_items || 0} 次，直接损失自然流与权重。`,
+      steps: [
+        "建立异常闭店 >30min 自动告警，高峰备货按周六指数 115 提前锁量防售罄",
+        "排查商责取消 Top3 门店的自动接单/库存同步机制，周目标压降 50%",
+      ],
+      targets: [
+        ...ohTopClose.slice(0, 2).map((x) => ({ name: x.name, note: `闭店${(x.tb_close_min / 60).toFixed(0)}h` })),
+        ...ohTopCancel.slice(0, 2).map((x) => ({ name: x.name, note: `商责${x.total}单` })),
+      ],
+    },
+    {
+      priority: "P1",
+      tag: "京东履约",
+      title: "京东准时率拉升与隐性险种核查",
+      metric_badge: `准时率 ${ohSum.jd_ontime_avg ?? "—"}% · 险种折月${(insMonthlyEst / 10000).toFixed(1)}万`,
+      est_monthly_gain_yuan: r2(insMonthlyEst * 0.15),
+      summary: `京东履约准时率均值仅 ${ohSum.jd_ontime_avg}%，三平台保险类隐性费折月约 ¥${Math.round(insMonthlyEst)}（京东食安险+准时保占大头）。`,
+      steps: [
+        "对准时率 <60% 门店优化出餐动线与出餐宝上报，评估准时保+投保必要性",
+        "复核京东账单随单保险与活动叠加扣费，剔除无回报低效补贴",
+      ],
+      targets: ohTopJd.slice(0, 4).map((x) => ({ name: x.name, note: `准时${x.jd_ontime}%` })),
+    },
+    {
+      priority: "P1",
+      tag: "财务底账",
+      title: "补齐缺失固成，锁定真亏损门店",
+      metric_badge: `${pnl_bridge.susp_fixed_count}店缺固成 · 常态${(pnl_bridge.full_cost_net_normal / 10000).toFixed(1)}万`,
+      est_monthly_gain_yuan: null,
+      summary: `账面净利虽为正，但按正常店中位固成补齐 ${pnl_bridge.susp_fixed_count} 店缺口后，剔冬至常态全成本估算净利约 ¥${Math.round(pnl_bridge.full_cost_net_normal)}。`,
+      steps: [
+        "本周内在财务主表补录 22 家门店真实房租/水电/人工底数",
+        "优先复盘补固成后转亏的门店，确认属爬坡期新店还是结构性亏损",
+      ],
+      targets: missingFixedStores.slice(0, 4).map((x) => ({ name: x.name, note: `缺口¥${Math.round(x.gap_30d)}/月` })),
+    },
+    {
+      priority: "P2",
+      tag: "预算再配置",
+      title: "推广预算向高口碑高毛利店迁移",
+      metric_badge: `美团推率 ${mtDecRatioPct ?? "—"}% · 贡献率领跑`,
+      est_monthly_gain_yuan: r2(Math.max(0, (platform_pnl.dec_summary.find((x) => x.plat === "美团外卖")?.net_contrib_pct || 38.8) - (platform_pnl.dec_summary.find((x) => x.plat === "京东外卖")?.net_contrib_pct || 28.1)) * 1000),
+      summary: `校准后美团12月推广费率 ${mtDecRatioPct}%、净贡献率领先淘宝/京东；建议把低效烧钱店预算迁移至高口碑高单均净利潜力店。`,
+      steps: [
+        "高烧低利店先控费率至 10% 以内，主抓套餐毛利与转化率",
+        `向 ${scale_candidates.length} 家低推广高口碑潜力店分批加投 15%–25% 测 ROI`,
+      ],
+      targets: scale_candidates.slice(0, 4).map((x) => ({ name: x.name, note: `推${x.ratio_pct}%·单利¥${x.unit_net}` })),
+    },
+  ];
+
   const deep_analysis = {
     meta: {
       built_at: builtAtNow(),
-      version: "v6.5-deep",
+      version: "v7.0-deep-sentiment",
       normal_days_count: normalDates.length,
       spike_dates: [...spikeDates],
     },
@@ -825,6 +1249,9 @@ function computeDeepAnalysis(d) {
     dow_rhythm,
     store_deep,
     data_anomalies_v7,
+    sentiment_lab,
+    promo_roi_v7,
+    action_playbook,
   };
 
   assertNoNonFinite(deep_analysis);
@@ -877,6 +1304,9 @@ function main() {
   console.log("[DEEP] 负责人标杆:", da.owner_benchmark.map((x) => `${x.owner} 日均${x.dec_norm_avg_sd} GM${x.gm_pct}% 低毛利${x.low_gm_ch_pct}% 缺固成${x.susp_fixed_count}`).join(" | "));
   console.log(`[DEEP] 冬至大考: ¥${da.solstice_review.rev} (${da.solstice_review.rev_mult}x, AOV ¥${da.solstice_review.aov}) | DOW峰=${da.dow_rhythm.find((x)=>x.dow===6)?.index} 谷=${da.dow_rhythm.find((x)=>x.dow===5)?.index}`);
   console.log(`[DEEP] 深度异常: MT低推广${da.data_anomalies_v7.promo_mt_low.count}天 TB高推广${da.data_anomalies_v7.promo_tb_high.count}天 JD子渠道缺${da.data_anomalies_v7.subch_jd_zero.count}天 未映射端口${da.data_anomalies_v7.unmapped_port_stores.length}家`);
+  const sl = da.sentiment_lab, pr7 = da.promo_roi_v7;
+  console.log(`[V7.0] 口碑情绪: 冬至前→后 食安 ${sl.period_compare[2]?.food_safety_neg_feedback_rate}%→${sl.period_compare[3]?.food_safety_neg_feedback_rate}% | 淘宝差评 ${sl.period_compare[2]?.tb_bad_rate_30}%→${sl.period_compare[3]?.tb_bad_rate_30}% | 健康均分 ${sl.store_health.avg_score} (${sl.store_health.risk_count}店<65分)`);
+  console.log(`[V7.0] 推广ROI: 美团冬至T+1合并费率 ${pr7.solstice_mt_t1.combined_ratio_pct}% | 烧钱预警 ${pr7.high_burn_stores.length}店 | 加投潜力 ${pr7.scale_candidates.length}店 | 作战卡 ${da.action_playbook.length}条`);
 }
 
 main();
