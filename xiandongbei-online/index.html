@@ -624,6 +624,13 @@
             </span>
             <span class="lvl-tag side-hide">L5–6</span>
           </button>
+          <button type="button" data-tab="orders" class="side-btn" title="逐笔订单收入、成本与毛利明细">
+            <span class="side-btn-l">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6M9 16h4"/></svg>
+              <span class="side-hide truncate">订单毛利</span>
+            </span>
+            <span class="lvl-tag side-hide">L7</span>
+          </button>
         </div>
 
         <div class="side-group">
@@ -908,6 +915,7 @@
       stores:    { title: "门店总览", desc: "L3 · 全量门店健康账本与排查入口" },
       store:     { title: "单店穿透", desc: "L4→L5→L6 · 单店整体 → 三平台 → 各端口" },
       ports:     { title: "平台与端口", desc: "全局 L5→L6 · 平台、8 端口、商品与口碑" },
+      orders:    { title: "订单毛利明细", desc: "L7 · 三平台逐笔订单收入、商品成本、毛利与商品构成四级下钻" },
       realtime:  { title: "今日实时", desc: "三平台后台独立盘中快照（不混算历史）" },
       deep:      { title: "深度分析", desc: "真实盈利校准、平台贡献、同店归因、四象限与冬至复盘" },
       anomalies: { title: "异常中心", desc: "门店异常清单 + 数据与口径异常审计" },
@@ -1016,6 +1024,20 @@
       bridgeExclSolstice: true,
       bridgeDeductHidden: true,
       bridgeEstFixed: true,
+      ordPlat: "mt",
+      ordView: "sum",         // sum | store
+      ordSi: -1,
+      ordCh: -1,
+      ordSort: "gross",
+      ordSearch: "",
+      ordFrom: "",
+      ordTo: "",
+      ordMargin: "all",       // all | loss | low | mid | high
+      ordSku: "",
+      ordRowSort: "date_desc",
+      ordPage: 0,
+      ordOpenIdx: -1,
+      ordPendingCanon: "",
       importMode: "merge",
       pendingTable: null,
       importStatus: "",
@@ -2287,6 +2309,7 @@
             <select id="singleStorePick" class="ctrl" style="min-width:170px;">
               ${allStores.slice().sort((a, b) => b.riskScore - a.riskScore || a.name.localeCompare(b.name, "zh-CN")).map((x) => `<option value="${x.i}" ${x.i === st.i ? "selected" : ""}>[${x.pri}] ${esc(maskName(x.name))} (${esc(x.city)})</option>`).join("")}
             </select>
+            <button type="button" data-open-orders-store="${esc(st.name)}" class="btn btn-sm">逐笔订单毛利 →</button>
             <button type="button" id="btnCopyTicket" class="btn btn-primary btn-sm">复制单店整改单</button>
           </div>
         </div>
@@ -2451,6 +2474,439 @@
           <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:6px;font-size:12.5px;color:var(--ink-2);line-height:1.55;">
             ${advice.length ? advice.map((a) => `<li>${esc(a)}</li>`).join("") : `<li>经营状态健康，保持稳定履约与出餐效率。</li>`}
           </ul>
+        </div>
+      `;
+    }
+
+    // ==================== L7：三平台逐笔订单毛利明细（懒加载分片） ====================
+    const ORD_CACHE = { manifest: null, loading: false, err: "", pn: {}, chunks: {}, chunkLoading: {}, pnLoading: {} };
+    const ORD_PAGE_SIZE = 50;
+
+    function ordAddDays(iso, n) {
+      return new Date(Date.parse(iso + "T00:00:00Z") + n * 86400000).toISOString().slice(0, 10);
+    }
+
+    function ensureOrdersManifest() {
+      if (ORD_CACHE.manifest || ORD_CACHE.loading) return;
+      ORD_CACHE.loading = true;
+      ORD_CACHE.err = "";
+      fetch("./data/orders/manifest.json")
+        .then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
+        .then((json) => {
+          ORD_CACHE.manifest = json;
+          ORD_CACHE.loading = false;
+          if (S.ordPendingCanon) {
+            const cn = S.ordPendingCanon;
+            S.ordPendingCanon = "";
+            openOrdersByCanon(cn);
+            return;
+          }
+          if (S.tab === "orders") render();
+        })
+        .catch((e) => {
+          ORD_CACHE.loading = false;
+          ORD_CACHE.err = `无法加载订单分片索引（./data/orders/manifest.json）：${e.message}。若直接双击本地 HTML（file://）打开，请使用线上 GitHub Pages 或本地 HTTP 服务访问。`;
+          if (S.tab === "orders") render();
+        });
+    }
+
+    function ensureStoreOrders(plat, si) {
+      const m = ORD_CACHE.manifest && ORD_CACHE.manifest.plats && ORD_CACHE.manifest.plats[plat];
+      if (!m) return false;
+      const stMeta = (m.stores || []).find((x) => x.si === si);
+      if (!stMeta) return false;
+      const ck = `${plat}_c${stMeta.chunk}`;
+      const hasChunk = !!ORD_CACHE.chunks[ck];
+      const hasPn = !!ORD_CACHE.pn[plat];
+      if (hasChunk && hasPn) return true;
+      const tasks = [];
+      if (!hasChunk && !ORD_CACHE.chunkLoading[ck]) {
+        ORD_CACHE.chunkLoading[ck] = true;
+        tasks.push(
+          fetch(`./data/orders/${ck}.json`)
+            .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+            .then((j) => { ORD_CACHE.chunks[ck] = j; })
+            .catch((e) => { ORD_CACHE.err = `分片 ${ck}.json 加载失败：${e.message}`; })
+            .finally(() => { delete ORD_CACHE.chunkLoading[ck]; })
+        );
+      }
+      if (!hasPn && !ORD_CACHE.pnLoading[plat]) {
+        ORD_CACHE.pnLoading[plat] = true;
+        tasks.push(
+          fetch(`./data/orders/${m.pn_file}`)
+            .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+            .then((j) => { ORD_CACHE.pn[plat] = j; })
+            .catch((e) => { ORD_CACHE.err = `商品字典 ${m.pn_file} 加载失败：${e.message}`; })
+            .finally(() => { delete ORD_CACHE.pnLoading[plat]; })
+        );
+      }
+      if (tasks.length) {
+        ORD_CACHE.err = "";
+        Promise.all(tasks).then(() => { if (S.tab === "orders") render(); });
+      }
+      return false;
+    }
+
+    function openOrdersByCanon(canonName) {
+      S.tab = "orders";
+      if (!ORD_CACHE.manifest) {
+        S.ordPendingCanon = canonName;
+        ensureOrdersManifest();
+        render();
+        return;
+      }
+      const orderKeys = [S.ordPlat, "mt", "tb", "jd"].filter((v, i, a) => a.indexOf(v) === i);
+      for (const pk of orderKeys) {
+        const p = ORD_CACHE.manifest.plats[pk];
+        if (!p) continue;
+        const found = (p.stores || []).find((x) => x.canon === canonName || x.name === canonName);
+        if (found) {
+          S.ordPlat = pk;
+          S.ordSi = found.si;
+          S.ordView = "store";
+          S.ordCh = -1; S.ordFrom = ""; S.ordTo = ""; S.ordMargin = "all"; S.ordSku = ""; S.ordPage = 0; S.ordOpenIdx = -1;
+          render();
+          return;
+        }
+      }
+      S.ordView = "sum";
+      S.ordSearch = canonName;
+      render();
+    }
+
+    function ordStoreAgg(p, si) {
+      const stMeta = (p.stores || []).find((x) => x.si === si);
+      const a = { si, name: stMeta ? stMeta.name : `店#${si}`, canon: stMeta ? stMeta.canon : null, orders: 0, rev: 0, fee: 0, netRev: 0, gmv: 0, cogs: 0, gross: 0, ch: {} };
+      (p.sc || []).forEach((r) => {
+        if (r[0] !== si) return;
+        const cn = p.ch[r[1]] || "";
+        a.orders += r[2]; a.rev += r[3]; a.fee += r[4]; a.netRev += r[5];
+        a.gmv += r[6]; a.cogs += r[7]; a.gross += r[8];
+        a.ch[cn] = { ci: r[1], ch: cn, orders: r[2], rev: r[3], fee: r[4], netRev: r[5], cogs: r[7], gross: r[8], margin: r[3] ? r[8] / r[3] : null };
+      });
+      a.margin = a.rev ? a.gross / a.rev : null;
+      a.unitGross = a.orders ? a.gross / a.orders : null;
+      const dep = (p.meta && p.meta.dep) || p.ch[p.ch.length - 1] || "";
+      a.depName = dep;
+      a.depShare = a.rev && a.ch[dep] ? a.ch[dep].rev / a.rev : 0;
+      return a;
+    }
+
+    function ordDecodeItems(str, pn) {
+      if (!str) return [];
+      return str.split("|").map((tok) => {
+        const kv = tok.split(":");
+        return { name: (pn && pn[+kv[0]]) || `商品#${kv[0]}`, qty: kv[1] || "1" };
+      });
+    }
+
+    function getFilteredStoreOrders(p, stMeta) {
+      const ck = `${p.key}_c${stMeta.chunk}`;
+      const chunk = ORD_CACHE.chunks[ck];
+      const pn = ORD_CACHE.pn[p.key] || [];
+      if (!chunk) return [];
+      const fromDt = S.ordFrom || p.meta.from;
+      const toDt = S.ordTo || p.meta.to;
+      const skuQ = S.ordSku.trim().toLowerCase();
+      const cis = S.ordCh < 0 ? p.ch.map((_, i) => i) : [S.ordCh];
+      const out = [];
+      for (const ci of cis) {
+        const arr = chunk[`${stMeta.si}-${ci}`] || [];
+        for (let i = 0; i < arr.length; i++) {
+          const r = arr[i];
+          const dt = ordAddDays(p.meta.from, r[0]);
+          if (fromDt && dt < fromDt) continue;
+          if (toDt && dt > toDt) continue;
+          const rev = Number(r[1]) || 0, fee = Number(r[2]) || 0, cogs = Number(r[3]) || 0;
+          const qty = Number(r[4]) || 0, cust = Number(r[5]) || 0, cov = Number(r[6]) || 0;
+          const gross = rev - cogs;
+          const margin = rev > 0 ? gross / rev : (rev < 0 ? -1 : null);
+          if (S.ordMargin === "loss" && !(gross < 0)) continue;
+          if (S.ordMargin === "low" && !(margin != null && margin >= 0 && margin < 0.35)) continue;
+          if (S.ordMargin === "mid" && !(margin != null && margin >= 0.35 && margin < 0.55)) continue;
+          if (S.ordMargin === "high" && !(margin != null && margin >= 0.55)) continue;
+          if (skuQ) {
+            const dec = ordDecodeItems(r[7], pn).map((x) => x.name).join(" ").toLowerCase();
+            if (!dec.includes(skuQ)) continue;
+          }
+          out.push({ id: `${ci}-${i}`, di: r[0], dt, ci, ch: p.ch[ci] || "", rev, fee, netRev: rev + fee, cogs, gross, margin, qty, cust, cov, itemsRaw: r[7] || "" });
+        }
+      }
+      if (S.ordRowSort === "date_desc") out.sort((a, b) => b.di - a.di || b.rev - a.rev);
+      else if (S.ordRowSort === "rev_desc") out.sort((a, b) => b.rev - a.rev);
+      else if (S.ordRowSort === "gross_desc") out.sort((a, b) => b.gross - a.gross);
+      else if (S.ordRowSort === "gross_asc") out.sort((a, b) => a.gross - b.gross);
+      else if (S.ordRowSort === "margin_asc") out.sort((a, b) => (a.margin ?? 99) - (b.margin ?? 99));
+      return out;
+    }
+
+    function downloadCsv(filename, header, rows) {
+      const escCsv = (v) => {
+        const s = v == null ? "" : String(v);
+        return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      const csv = "\uFEFF" + [header, ...rows].map((r) => r.map(escCsv).join(",")).join("\r\n");
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+
+    function renderOrders() {
+      if (!ORD_CACHE.manifest) {
+        if (!ORD_CACHE.err) ensureOrdersManifest();
+        return `
+          ${breadcrumbHtml([{ label: "品牌总盘 (L1)", action: `data-goto-tab="brand"` }, { label: "订单毛利明细 (L7)" }])}
+          <div class="card" style="padding:36px;text-align:center;">
+            ${ORD_CACHE.err
+              ? `<div style="color:var(--err);font-weight:600;margin-bottom:8px;">${esc(ORD_CACHE.err)}</div><button type="button" id="btnOrdRetry" class="btn btn-primary btn-sm">重试加载</button>`
+              : `<div style="font-size:14px;font-weight:600;margin-bottom:6px;">正在按需加载三平台 59.3 万笔订单索引…</div><div class="tbl-meta">首次仅拉取 ~50 KB 索引，点击具体门店后再按需下载对应分片</div>`}
+          </div>`;
+      }
+      const man = ORD_CACHE.manifest;
+      const platKeys = ["mt", "tb", "jd"].filter((k) => man.plats && man.plats[k]);
+      if (!man.plats[S.ordPlat]) S.ordPlat = platKeys[0] || "mt";
+      const p = man.plats[S.ordPlat];
+      const m = p.meta;
+      const yf = (n, d = 0) => (n == null || !isFinite(n)) ? "—" : `${n < 0 ? "-" : ""}¥${nf(Math.abs(n), d)}`;
+
+      const platTabs = `<div class="seg" style="flex-wrap:wrap;">
+        ${platKeys.map((k) => {
+          const pp = man.plats[k];
+          return `<button type="button" data-ord-plat="${k}" class="${S.ordPlat === k ? "on" : ""}">${esc(pp.name)} <span style="opacity:.75;font-weight:400;">(${nf(pp.meta.orders)}单)</span></button>`;
+        }).join("")}
+      </div>`;
+
+      if (S.ordView === "store" && S.ordSi >= 0) {
+        const stMeta = (p.stores || []).find((x) => x.si === S.ordSi);
+        if (!stMeta) { S.ordView = "sum"; }
+        else {
+          const ready = ensureStoreOrders(p.key, stMeta.si);
+          const sa = ordStoreAgg(p, stMeta.si);
+          const canonSt = sa.canon ? RAW.stores.find((s) => s.name === sa.canon) : null;
+          if (!ready) {
+            return `
+              ${breadcrumbHtml([{ label: "品牌总盘 (L1)", action: `data-goto-tab="brand"` }, { label: "订单毛利 (L7)", action: `data-ord-back="1"` }, { label: maskName(sa.name) }])}
+              <div class="card" style="padding:36px;text-align:center;">
+                ${ORD_CACHE.err
+                  ? `<div style="color:var(--err);font-weight:600;margin-bottom:8px;">${esc(ORD_CACHE.err)}</div><button type="button" data-ord-back="1" class="btn btn-sm">← 返回汇总</button>`
+                  : `<div style="font-size:14px;font-weight:600;margin-bottom:6px;">正在加载「${esc(maskName(sa.name))}」逐笔订单分片…</div><div class="tbl-meta">仅按需加载该店所属小分片与商品字典，后续切换瞬开</div>`}
+              </div>`;
+          }
+          const pn = ORD_CACHE.pn[p.key] || [];
+          const rows = getFilteredStoreOrders(p, stMeta);
+          const fOrd = rows.length;
+          let fRev = 0, fCogs = 0, fFee = 0, fLoss = 0;
+          rows.forEach((r) => { fRev += r.rev; fCogs += r.cogs; fFee += r.fee; if (r.gross < 0) fLoss++; });
+          const fGross = fRev - fCogs;
+          const pages = Math.max(1, Math.ceil(fOrd / ORD_PAGE_SIZE));
+          if (S.ordPage >= pages) S.ordPage = pages - 1;
+          const stIdx = S.ordPage * ORD_PAGE_SIZE;
+          const pageRows = rows.slice(stIdx, stIdx + ORD_PAGE_SIZE);
+
+          return `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+              ${breadcrumbHtml([
+                { label: "品牌总盘 (L1)", action: `data-goto-tab="brand"` },
+                { label: `订单毛利 (${esc(p.name)})`, action: `data-ord-back="1"` },
+                { label: maskName(sa.canon || sa.name) },
+              ])}
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                ${platTabs}
+                <button type="button" data-ord-back="1" class="btn btn-sm">← 返回门店汇总</button>
+                ${canonSt ? `<button type="button" data-open-store="${canonSt.i}" class="btn btn-primary btn-sm">去单店体检 L4 →</button>` : ""}
+              </div>
+            </div>
+
+            <div class="verdict verdict-info">
+              <div class="verdict-head">
+                <div class="verdict-title"><span>${esc(maskName(sa.name))}</span><span class="badge b-teal">${esc(p.name)}</span></div>
+                <span class="tbl-meta">覆盖 ${esc(m.from)} ~ ${esc(m.to)} · 全期 ${nf(sa.orders)} 单</span>
+              </div>
+              <div style="font-size:12px;color:var(--ink-2);">全期订单收入 <b>${yuan(sa.rev, 2)}</b> − 商品成本 <b>${yuan(sa.cogs, 2)}</b> = 毛利 <b>${yuan(sa.gross, 2)}</b>（毛利率 <b>${pct(sa.margin, 2)}</b>）｜结算外平台费用(参考) <b>${yf(sa.fee, 2)}</b> · 实际到账(参考) <b>${yuan(sa.netRev, 2)}</b></div>
+            </div>
+
+            <div class="card">
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <div class="seg">
+                  <button type="button" data-ord-ch="-1" class="${S.ordCh < 0 ? "on" : ""}">全部渠道</button>
+                  ${p.ch.map((cn, ci) => `<button type="button" data-ord-ch="${ci}" class="${S.ordCh === ci ? "on" : ""}">${esc(cn)}</button>`).join("")}
+                </div>
+                <input id="ordFrom" type="date" class="ctrl" value="${esc(S.ordFrom || m.from)}" min="${esc(m.from)}" max="${esc(m.to)}">
+                <span class="tbl-meta">至</span>
+                <input id="ordTo" type="date" class="ctrl" value="${esc(S.ordTo || m.to)}" min="${esc(m.from)}" max="${esc(m.to)}">
+                <div class="seg">
+                  <button type="button" data-ord-quick="all" class="${!S.ordFrom && !S.ordTo ? "on" : ""}">全期</button>
+                  <button type="button" data-ord-quick="7">近7天</button>
+                  <button type="button" data-ord-quick="30">近30天</button>
+                  ${m.from <= "2026-12-22" && m.to >= "2026-12-22" ? `<button type="button" data-ord-quick="solstice" class="${S.ordFrom === "2026-12-22" && S.ordTo === "2026-12-22" ? "on" : ""}">冬至12-22</button>` : ""}
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <select id="ordMarginSel" class="ctrl">
+                  <option value="all" ${S.ordMargin === "all" ? "selected" : ""}>全部毛利区间</option>
+                  <option value="loss" ${S.ordMargin === "loss" ? "selected" : ""}>仅亏损单 (毛利 &lt; 0)</option>
+                  <option value="low" ${S.ordMargin === "low" ? "selected" : ""}>低毛利 (0% ~ 35%)</option>
+                  <option value="mid" ${S.ordMargin === "mid" ? "selected" : ""}>正常毛利 (35% ~ 55%)</option>
+                  <option value="high" ${S.ordMargin === "high" ? "selected" : ""}>高毛利 (≥ 55%)</option>
+                </select>
+                <select id="ordRowSortSel" class="ctrl">
+                  <option value="date_desc" ${S.ordRowSort === "date_desc" ? "selected" : ""}>排序：日期降序</option>
+                  <option value="rev_desc" ${S.ordRowSort === "rev_desc" ? "selected" : ""}>排序：订单收入降序</option>
+                  <option value="gross_desc" ${S.ordRowSort === "gross_desc" ? "selected" : ""}>排序：毛利降序</option>
+                  <option value="gross_asc" ${S.ordRowSort === "gross_asc" ? "selected" : ""}>排序：毛利升序（先看亏钱单）</option>
+                  <option value="margin_asc" ${S.ordRowSort === "margin_asc" ? "selected" : ""}>排序：毛利率升序</option>
+                </select>
+                <input id="ordSkuSearch" type="text" class="ctrl" style="min-width:190px;flex:1;" placeholder="搜索商品名（如：牛肉、全家福、肉夹馍）" value="${esc(S.ordSku)}">
+                <button type="button" id="btnOrdExportRows" class="btn btn-sm">导出当前筛选 CSV (${nf(fOrd)}单)</button>
+              </div>
+            </div>
+
+            <div class="grid g-4">
+              ${kpiCard("筛选订单数", nf(fOrd) + " 单", fLoss ? `<span class="badge b-err">亏损单 ${nf(fLoss)}</span>` : `<span class="badge b-ok">无亏损单</span>`, `占本店 ${pct(sa.orders ? fOrd / sa.orders : 0)}`)}
+              ${kpiCard("筛选订单收入", yuan(fRev, 2), "", `单均收入 ${yuan(fOrd ? fRev / fOrd : null, 2)}`)}
+              ${kpiCard("筛选商品成本", yuan(fCogs, 2), "", `单均成本 ${yuan(fOrd ? fCogs / fOrd : null, 2)}`)}
+              ${kpiCard("筛选毛利 / 毛利率", yuan(fGross, 2), `<span class="badge ${fRev > 0 && fGross / fRev >= 0.45 ? "b-ok" : "b-warn"}">${pct(fRev > 0 ? fGross / fRev : null, 2)}</span>`, `单均毛利 ${yuan(fOrd ? fGross / fOrd : null, 2)} · 平台费 ${yf(fFee, 0)}`)}
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div><h2 class="card-title">逐笔订单明细（点击任意行展开商品构成与毛利计算式）</h2><p class="card-sub">共 ${nf(fOrd)} 单 · 第 ${S.ordPage + 1} / ${pages} 页（每页 ${ORD_PAGE_SIZE} 单）</p></div>
+                ${pages > 1 ? `<div style="display:flex;gap:6px;align-items:center;"><button type="button" data-ord-pg="-1" class="btn btn-sm" ${S.ordPage <= 0 ? "disabled" : ""}>上一页</button><span class="tbl-meta">${S.ordPage + 1}/${pages}</span><button type="button" data-ord-pg="1" class="btn btn-sm" ${S.ordPage >= pages - 1 ? "disabled" : ""}>下一页</button></div>` : ""}
+              </div>
+              <div class="tbl-wrap"><table class="dt">
+                <thead><tr>
+                  <th>日期</th><th>渠道</th><th class="num">订单收入</th><th class="num">商品成本</th><th class="num">毛利</th><th class="num">毛利率</th>
+                  <th class="num">平台费(参)</th><th class="num">实际到账</th><th class="num">顾客实付</th><th class="num">件数</th><th class="num">覆盖</th><th>商品构成</th>
+                </tr></thead>
+                <tbody>
+                  ${pageRows.length ? pageRows.map((o, idx) => {
+                    const gIdx = stIdx + idx;
+                    const items = ordDecodeItems(o.itemsRaw, pn);
+                    const brief = items.length > 2 ? `${items.slice(0, 2).map((x) => `${x.name}×${x.qty}`).join(" / ")} 等${items.length}项` : (items.map((x) => `${x.name}×${x.qty}`).join(" / ") || "—");
+                    const isOpen = S.ordOpenIdx === gIdx;
+                    return `<tr class="clickable" data-ord-expand="${gIdx}">
+                      <td style="white-space:nowrap;">${esc(o.dt)}</td>
+                      <td><span class="badge b-mute">${esc(o.ch)}</span></td>
+                      <td class="num">${yuan(o.rev, 2)}</td>
+                      <td class="num">${yuan(o.cogs, 2)}</td>
+                      <td class="num"><b style="color:${o.gross < 0 ? "var(--err)" : "var(--ok)"};">${yuan(o.gross, 2)}</b></td>
+                      <td class="num"><span class="badge ${o.margin == null ? "b-mute" : (o.margin < 0 ? "b-err" : (o.margin < 0.35 ? "b-warn" : (o.margin >= 0.55 ? "b-ok" : "b-teal")))}">${pct(o.margin, 1)}</span></td>
+                      <td class="num tbl-meta">${yf(o.fee, 2)}</td>
+                      <td class="num tbl-meta">${yuan(o.netRev, 2)}</td>
+                      <td class="num tbl-meta">${yuan(o.cust, 2)}</td>
+                      <td class="num">${nf(o.qty, o.qty % 1 ? 1 : 0)}</td>
+                      <td class="num tbl-meta">${Math.round(o.cov)}%</td>
+                      <td style="max-width:260px;" class="truncate">${esc(brief)}</td>
+                    </tr>${isOpen ? `<tr><td colspan="12" style="background:var(--surface-2);padding:12px 14px;">
+                      <div style="font-size:12px;margin-bottom:6px;line-height:1.6;">
+                        <b>毛利计算明细：</b>订单收入 <b>${yuan(o.rev, 2)}</b> − 商品成本 <b>${yuan(o.cogs, 2)}</b> = <b style="color:${o.gross < 0 ? "var(--err)" : "var(--ok)"};">${yuan(o.gross, 2)}</b>（毛利率 ${pct(o.margin, 2)}）
+                        ｜ 结算外平台费(参)：${yf(o.fee, 2)} → 实际到账(参)：<b>${yuan(o.netRev, 2)}</b> ｜ 顾客实付：${yuan(o.cust, 2)}
+                      </div>
+                      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                        ${items.length ? items.map((x) => `<span class="badge b-mute">${esc(x.name)} × ${esc(x.qty)}</span>`).join("") : `<span class="tbl-meta">无商品明细（可能为未覆盖商品行或异常单）</span>`}
+                      </div>
+                    </td></tr>` : ""}`;
+                  }).join("") : `<tr><td colspan="12" style="text-align:center;padding:24px;" class="tbl-meta">当前筛选条件下无匹配订单</td></tr>`}
+                </tbody>
+              </table></div>
+            </div>`;
+        }
+      }
+
+      // ---- 汇总视图 ----
+      const dep = (m && m.dep) || p.ch[p.ch.length - 1] || "";
+      let stList = (p.stores || []).map((s) => ordStoreAgg(p, s.si));
+      const sq = S.ordSearch.trim().toLowerCase();
+      if (S.ordCh >= 0 && p.ch[S.ordCh]) stList = stList.filter((a) => a.ch[p.ch[S.ordCh]] && a.ch[p.ch[S.ordCh]].orders > 0);
+      if (sq) stList = stList.filter((a) => a.name.toLowerCase().includes(sq) || (a.canon && a.canon.toLowerCase().includes(sq)));
+      const sortKey = S.ordSort;
+      stList.sort((a, b) => (b[sortKey] || 0) - (a[sortKey] || 0));
+
+      return `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          ${breadcrumbHtml([{ label: "品牌总盘 (L1)", action: `data-goto-tab="brand"` }, { label: "订单毛利明细 (L7)" }])}
+          ${platTabs}
+        </div>
+
+        <div class="verdict verdict-info">
+          <div class="verdict-head">
+            <div class="verdict-title"><span class="badge b-accent">L7 逐笔订单核算</span><span>${esc(p.name)} · ${esc(m.from)} ~ ${esc(m.to)}（${nf(m.orders)} 单 · ${nf(m.stores)} 家店）</span></div>
+            <button type="button" id="btnOrdExportStores" class="btn btn-sm">导出门店汇总 CSV</button>
+          </div>
+          <div style="font-size:12px;color:var(--ink-2);line-height:1.55;">
+            <b>口径说明：</b><b>毛利 = 订单收入 − 商品成本</b>（唯一主指标）；平台在结算外另扣的推广/保障/联盟/赔付（本期参考 <b>${yf(m.fee, 0)}</b>）单独列示，不混入毛利。点击任意门店行即可下钻查看该店<b>每一笔订单</b>的收入、成本、毛利与商品构成。数据构建：${esc(m.buildAt || man.built_at)}。
+          </div>
+        </div>
+
+        <div class="grid g-4">
+          ${kpiCard("有效订单数", nf(m.orders) + " 单", `<span class="badge b-teal">${nf(m.stores)} 店</span>`, esc(p.src))}
+          ${kpiCard("订单收入", wan(m.revenue, 2), "", `客单 ${yuan(m.orders ? m.revenue / m.orders : null, 2)}`)}
+          ${kpiCard("商品成本", wan(m.cogs, 2), "", `覆盖率 ${pct(m.coverage, 2)}`)}
+          ${kpiCard("毛利 / 毛利率", wan(m.gross, 2), `<span class="badge ${(m.margin || 0) >= 0.45 ? "b-ok" : "b-warn"}">${pct(m.margin, 2)}</span>`, `单均毛利 ${yuan(m.orders ? m.gross / m.orders : null, 2)}`)}
+        </div>
+
+        <div class="grid g-3">
+          ${(p.channels || []).map((c) => `<div class="card">
+            <div class="card-head"><h2 class="card-title">${esc(c.name)}</h2><span class="badge b-mute">${nf(c.stores)} 店 · ${nf(c.orders)} 单</span></div>
+            <div class="grid g-2">
+              <div class="mini-stat"><div class="mini-stat-k">订单收入（占比 ${pct(c.revShare, 1)}）</div><div class="mini-stat-v">${wan(c.revenue, 2)}</div></div>
+              <div class="mini-stat"><div class="mini-stat-k">毛利（毛利率 ${pct(c.margin, 2)}）</div><div class="mini-stat-v" style="color:${(c.margin || 0) >= 0.45 ? "var(--ok)" : "var(--warn)"};">${wan(c.gross, 2)}</div></div>
+            </div>
+            <div class="tbl-meta" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px;">
+              <span>单均收入 ${yuan(c.orders ? c.revenue / c.orders : null, 2)}</span>
+              <span>单均毛利 <b>${yuan(c.unitGross, 2)}</b></span>
+              <span>平台费(参) ${yf(c.fee, 0)}</span>
+            </div>
+          </div>`).join("")}
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div><h2 class="card-title">分店订单毛利汇总（点击店名穿透逐笔订单）</h2><p class="card-sub">当前显示 ${nf(stList.length)} 家门店</p></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <div class="seg">
+                <button type="button" data-ord-ch="-1" class="${S.ordCh < 0 ? "on" : ""}">全部渠道</button>
+                ${p.ch.map((cn, ci) => `<button type="button" data-ord-ch="${ci}" class="${S.ordCh === ci ? "on" : ""}">${esc(cn)}</button>`).join("")}
+              </div>
+              <input id="ordStoreSearch" type="text" class="ctrl" style="min-width:160px;" placeholder="搜索门店…" value="${esc(S.ordSearch)}">
+            </div>
+          </div>
+          <div class="tbl-wrap"><table class="dt">
+            <thead><tr>
+              <th>门店</th>
+              <th class="num clickable" data-ord-sort="orders">订单${S.ordSort === "orders" ? " ↓" : ""}</th>
+              <th class="num clickable" data-ord-sort="rev">订单收入${S.ordSort === "rev" ? " ↓" : ""}</th>
+              <th class="num">商品成本</th>
+              <th class="num clickable" data-ord-sort="gross">毛利${S.ordSort === "gross" ? " ↓" : ""}</th>
+              <th class="num clickable" data-ord-sort="margin">毛利率${S.ordSort === "margin" ? " ↓" : ""}</th>
+              <th class="num clickable" data-ord-sort="unitGross">单均毛利${S.ordSort === "unitGross" ? " ↓" : ""}</th>
+              <th class="num clickable" data-ord-sort="depShare">${esc(dep)}占比${S.ordSort === "depShare" ? " ↓" : ""}</th>
+              <th class="num">平台费(参)</th>
+              <th class="num">实际到账(参)</th>
+              <th class="num">明细</th>
+            </tr></thead>
+            <tbody>
+              ${stList.map((a) => `<tr class="clickable" data-ord-si="${a.si}">
+                <td><b>${esc(maskName(a.canon || a.name))}</b>${a.canon && a.canon !== a.name ? `<div class="tbl-meta">${esc(maskName(a.name))}</div>` : ""}</td>
+                <td class="num">${nf(a.orders)}</td>
+                <td class="num">${yuan(a.rev, 0)}</td>
+                <td class="num">${yuan(a.cogs, 0)}</td>
+                <td class="num"><b>${yuan(a.gross, 0)}</b></td>
+                <td class="num"><span class="badge ${(a.margin || 0) >= 0.45 ? "b-ok" : "b-warn"}">${pct(a.margin, 2)}</span></td>
+                <td class="num">${yuan(a.unitGross, 2)}</td>
+                <td class="num">${pct(a.depShare, 1)}</td>
+                <td class="num tbl-meta">${yf(a.fee, 0)}</td>
+                <td class="num tbl-meta">${yuan(a.netRev, 0)}</td>
+                <td class="num"><span class="link-cta">逐笔订单 →</span></td>
+              </tr>`).join("")}
+            </tbody>
+          </table></div>
         </div>
       `;
     }
@@ -3745,7 +4201,7 @@
         $("#sideAnomBadge").style.display = p0n > 0 ? "inline-flex" : "none"; $("#sideAnomBadge").textContent = `P0 ${p0n}`;
         $("#sideNewBadge").style.display = newn > 0 ? "inline-flex" : "none"; $("#sideNewBadge").textContent = `${newn}`;
       }
-      const isRt = S.tab === "realtime";
+      const isRt = S.tab === "realtime" || S.tab === "orders";
       $("#filterBar").classList.toggle("is-hidden", isRt);
       $("#filterBar").classList.toggle("mobile-open", !isRt && S.mobileFilterOpen);
       $("#btnMobileFilter").style.visibility = isRt ? "hidden" : "visible";
@@ -3767,7 +4223,7 @@
     function render() {
       syncChrome();
       if (!RAW || !RAW.dates || !RAW.dates.length) { $("#appMain").innerHTML = `<div class="card" style="padding:40px;text-align:center;">数据未载入</div>`; return; }
-      const views = { brand: renderBrand, region: renderRegion, stores: renderStores, store: renderSingleStore, ports: renderPorts, realtime: renderRealtime, deep: renderDeep, anomalies: renderAnomalies, newstores: renderNewStores, tools: renderTools };
+      const views = { brand: renderBrand, region: renderRegion, stores: renderStores, store: renderSingleStore, ports: renderPorts, orders: renderOrders, realtime: renderRealtime, deep: renderDeep, anomalies: renderAnomalies, newstores: renderNewStores, tools: renderTools };
       $("#appMain").innerHTML = (views[S.tab] || renderBrand)();
       bindViewEvents();
     }
@@ -3780,6 +4236,49 @@
       $$("[data-clear-city]", m).forEach((el) => el.addEventListener("click", () => { S.city = "all"; render(); }));
       $$("[data-clear-owner]", m).forEach((el) => el.addEventListener("click", () => { S.owner = "all"; render(); }));
       $$("[data-open-store]", m).forEach((el) => el.addEventListener("click", () => openStore(Number(el.dataset.openStore))));
+      $$("[data-open-orders-store]", m).forEach((el) => el.addEventListener("click", () => openOrdersByCanon(el.dataset.openOrdersStore)));
+      $$("[data-ord-plat]", m).forEach((b) => b.addEventListener("click", () => {
+        S.ordPlat = b.dataset.ordPlat; S.ordView = "sum"; S.ordSi = -1; S.ordCh = -1; S.ordFrom = ""; S.ordTo = ""; S.ordMargin = "all"; S.ordSku = ""; S.ordPage = 0; S.ordOpenIdx = -1; render();
+      }));
+      $$("[data-ord-back]", m).forEach((b) => b.addEventListener("click", () => { S.ordView = "sum"; S.ordSi = -1; S.ordOpenIdx = -1; render(); }));
+      $$("[data-ord-si]", m).forEach((el) => el.addEventListener("click", () => {
+        S.ordSi = Number(el.dataset.ordSi); S.ordView = "store"; S.ordCh = -1; S.ordFrom = ""; S.ordTo = ""; S.ordMargin = "all"; S.ordSku = ""; S.ordPage = 0; S.ordOpenIdx = -1; render();
+      }));
+      $$("[data-ord-ch]", m).forEach((b) => b.addEventListener("click", () => { S.ordCh = Number(b.dataset.ordCh); S.ordPage = 0; S.ordOpenIdx = -1; render(); }));
+      $$("[data-ord-sort]", m).forEach((th) => th.addEventListener("click", () => { S.ordSort = th.dataset.ordSort; render(); }));
+      $$("[data-ord-pg]", m).forEach((b) => b.addEventListener("click", () => { S.ordPage = Math.max(0, S.ordPage + Number(b.dataset.ordPg)); S.ordOpenIdx = -1; render(); }));
+      $$("[data-ord-expand]", m).forEach((tr) => tr.addEventListener("click", () => { const gi = Number(tr.dataset.ordExpand); S.ordOpenIdx = S.ordOpenIdx === gi ? -1 : gi; render(); }));
+      $$("[data-ord-quick]", m).forEach((b) => b.addEventListener("click", () => {
+        const pm = ORD_CACHE.manifest && ORD_CACHE.manifest.plats[S.ordPlat]; if (!pm) return;
+        const q = b.dataset.ordQuick, mf = pm.meta.from, mt = pm.meta.to;
+        if (q === "all") { S.ordFrom = ""; S.ordTo = ""; }
+        else if (q === "solstice") { S.ordFrom = "2026-12-22"; S.ordTo = "2026-12-22"; }
+        else { S.ordTo = mt; S.ordFrom = ordAddDays(mt, 1 - Number(q)); if (S.ordFrom < mf) S.ordFrom = mf; }
+        S.ordPage = 0; S.ordOpenIdx = -1; render();
+      }));
+      const ordRetry = $("#btnOrdRetry", m); if (ordRetry) ordRetry.addEventListener("click", () => { ORD_CACHE.err = ""; ORD_CACHE.manifest = null; ensureOrdersManifest(); render(); });
+      const ordSS = $("#ordStoreSearch", m); if (ordSS) ordSS.addEventListener("input", (e) => { S.ordSearch = e.target.value; render(); const el = $("#ordStoreSearch"); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } });
+      const ordFromEl = $("#ordFrom", m); if (ordFromEl) ordFromEl.addEventListener("change", (e) => { S.ordFrom = e.target.value; S.ordPage = 0; S.ordOpenIdx = -1; render(); });
+      const ordToEl = $("#ordTo", m); if (ordToEl) ordToEl.addEventListener("change", (e) => { S.ordTo = e.target.value; S.ordPage = 0; S.ordOpenIdx = -1; render(); });
+      const ordMgEl = $("#ordMarginSel", m); if (ordMgEl) ordMgEl.addEventListener("change", (e) => { S.ordMargin = e.target.value; S.ordPage = 0; S.ordOpenIdx = -1; render(); });
+      const ordRsEl = $("#ordRowSortSel", m); if (ordRsEl) ordRsEl.addEventListener("change", (e) => { S.ordRowSort = e.target.value; S.ordPage = 0; S.ordOpenIdx = -1; render(); });
+      const ordSkuEl = $("#ordSkuSearch", m); if (ordSkuEl) ordSkuEl.addEventListener("input", (e) => { S.ordSku = e.target.value; S.ordPage = 0; S.ordOpenIdx = -1; render(); const el = $("#ordSkuSearch"); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } });
+      const ordExpSt = $("#btnOrdExportStores", m); if (ordExpSt) ordExpSt.addEventListener("click", () => {
+        const p = ORD_CACHE.manifest && ORD_CACHE.manifest.plats[S.ordPlat]; if (!p) return;
+        const list = (p.stores || []).map((s) => ordStoreAgg(p, s.si)).sort((a, b) => (b.gross || 0) - (a.gross || 0));
+        downloadCsv(`鲜东北_${p.name}_门店订单毛利汇总.csv`,
+          ["门店", "规范名", "订单数", "订单收入", "商品成本", "毛利", "毛利率%", "单均毛利", "平台费(参考)", "实际到账(参考)"],
+          list.map((a) => [a.name, a.canon || "", a.orders, a.rev.toFixed(2), a.cogs.toFixed(2), a.gross.toFixed(2), a.margin != null ? (a.margin * 100).toFixed(2) : "", a.unitGross != null ? a.unitGross.toFixed(2) : "", a.fee.toFixed(2), a.netRev.toFixed(2)]));
+      });
+      const ordExpRows = $("#btnOrdExportRows", m); if (ordExpRows) ordExpRows.addEventListener("click", () => {
+        const p = ORD_CACHE.manifest && ORD_CACHE.manifest.plats[S.ordPlat]; if (!p) return;
+        const stMeta = (p.stores || []).find((x) => x.si === S.ordSi); if (!stMeta) return;
+        const pn = ORD_CACHE.pn[p.key] || [];
+        const rows = getFilteredStoreOrders(p, stMeta);
+        downloadCsv(`鲜东北_${p.name}_${stMeta.canon || stMeta.name}_逐笔订单毛利.csv`,
+          ["日期", "渠道", "订单收入", "商品成本", "毛利", "毛利率%", "平台费(参考)", "实际到账(参考)", "顾客实付", "件数", "成本覆盖率%", "商品构成"],
+          rows.map((o) => [o.dt, o.ch, o.rev.toFixed(2), o.cogs.toFixed(2), o.gross.toFixed(2), o.margin != null ? (o.margin * 100).toFixed(2) : "", o.fee.toFixed(2), o.netRev.toFixed(2), o.cust.toFixed(2), o.qty, o.cov, ordDecodeItems(o.itemsRaw, pn).map((x) => `${x.name}x${x.qty}`).join(" / ")]));
+      });
       $$("[data-tmetric]", m).forEach((b) => b.addEventListener("click", () => { S.trendMetric = b.dataset.tmetric; render(); }));
       const ma = $("#btnMa7", m); if (ma) ma.addEventListener("click", () => { S.showMa7 = !S.showMa7; render(); });
       $$("[data-pnl]", m).forEach((b) => b.addEventListener("click", () => { S.pnlPeriod = b.dataset.pnl; render(); }));
