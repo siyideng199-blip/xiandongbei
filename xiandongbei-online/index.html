@@ -549,6 +549,45 @@
       .ai-exp-grid { grid-template-columns: 1fr; }
       #btnAiWide { display: none; }
     }
+
+    /* ==================== 日度涨跌归因 (Variance) ==================== */
+    .var-ctrl-bar {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 11px 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 9px 14px; box-shadow: var(--shadow-sm);
+    }
+    .var-kpi { cursor: pointer; transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease; }
+    .var-kpi:hover { border-color: var(--border-strong); }
+    .var-kpi.is-on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), var(--shadow-sm); background: color-mix(in srgb, var(--accent) 3.5%, var(--surface)); }
+    .var-plat-card {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px;
+      padding: 13px 15px; display: flex; flex-direction: column; gap: 9px; min-width: 0;
+    }
+    .var-port-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .var-port-pill {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px;
+      padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--ink-2); white-space: nowrap;
+    }
+    .var-port-pill.up { background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 32%, transparent); color: var(--ok); }
+    .var-port-pill.dn { background: var(--err-soft); border-color: color-mix(in srgb, var(--err) 30%, transparent); color: var(--err); }
+    .var-port-pill b { color: inherit; font-weight: 700; }
+    .var-row-sel td { background: color-mix(in srgb, var(--accent) 6.5%, var(--surface)) !important; }
+    .var-row-sel td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+    .var-chip-drv {
+      display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600;
+      padding: 2px 6px; border-radius: 5px; white-space: nowrap;
+    }
+    .var-chip-drv.up { background: var(--ok-soft); color: var(--ok); }
+    .var-chip-drv.dn { background: var(--err-soft); color: var(--err); }
+    .var-chip-drv.flat { background: var(--mute-soft); color: var(--ink-3); }
+    .var-scope-badge {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 700;
+      padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent);
+    }
+    @media (max-width: 639px) {
+      .var-ctrl-bar { padding: 10px 11px; }
+    }
   </style>
 </head>
 <body>
@@ -595,6 +634,13 @@
               <span class="side-hide truncate">品牌总盘</span>
             </span>
             <span class="lvl-tag side-hide">L1</span>
+          </button>
+          <button type="button" data-tab="variance" class="side-btn" title="日度涨跌归因（对比昨日/上周同日/上月同日）">
+            <span class="side-btn-l">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/></svg>
+              <span class="side-hide truncate">日度涨跌</span>
+            </span>
+            <span class="lvl-tag side-hide">对比</span>
           </button>
           <button type="button" data-tab="region" class="side-btn" title="区域拆解">
             <span class="side-btn-l">
@@ -912,6 +958,7 @@
     // ==================== 视图元信息 & 口径定义 ====================
     const TAB_META = {
       brand:     { title: "品牌总盘", desc: "L1 · 全局健康灯、目标达成与问题指路" },
+      variance:  { title: "日度涨跌归因", desc: "品牌→区域→门店→平台→端口 · 对比昨日 / 上周同日 / 上月同日" },
       region:    { title: "区域拆解", desc: "L2 · 按城市与负责人定位拖累区域" },
       stores:    { title: "门店总览", desc: "L3 · 全量门店健康账本与排查入口" },
       store:     { title: "单店穿透", desc: "L4→L5→L6 · 单店整体 → 三平台 → 各端口" },
@@ -1039,6 +1086,16 @@
       ordPage: 0,
       ordOpenIdx: -1,
       ordPendingCanon: "",
+      varDate: "",
+      varBase: "dod",         // dod | wow | mom
+      varMetric: "net",       // net | ord
+      varWfMode: "port",      // plat | port
+      varRegMode: "city",     // city | owner
+      varRegPick: "",
+      varStoreFilter: "all",  // all | up | dn | reg
+      varStoreSort: "drop",   // drop | gain | cur | dodPct | wowPct | momPct
+      varStoreSearch: "",
+      varSelectedStore: "",
       importMode: "merge",
       pendingTable: null,
       importStatus: "",
@@ -2475,6 +2532,868 @@
           <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:6px;font-size:12.5px;color:var(--ink-2);line-height:1.55;">
             ${advice.length ? advice.map((a) => `<li>${esc(a)}</li>`).join("") : `<li>经营状态健康，保持稳定履约与出餐效率。</li>`}
           </ul>
+        </div>
+      `;
+    }
+
+    // ==================== 日度涨跌归因（品牌→区域→门店→平台→端口，懒加载立方体） ====================
+    const PV_CACHE = { data: null, loading: false, err: "", dates: [], dateIdx: {}, byDate: {}, byDateStore: {}, portMeta: [], storeNames: [], plats: ["美团外卖", "淘宝闪购", "京东外卖"] };
+
+    function ensureDailyPorts() {
+      if (PV_CACHE.data || PV_CACHE.loading) return;
+      PV_CACHE.loading = true;
+      PV_CACHE.err = "";
+      fetch("./data/daily_ports.json")
+        .then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
+        .then((json) => {
+          PV_CACHE.data = json;
+          PV_CACHE.dates = json.dates || [];
+          PV_CACHE.storeNames = json.stores || [];
+          PV_CACHE.plats = json.plats || ["美团外卖", "淘宝闪购", "京东外卖"];
+          PV_CACHE.portMeta = (json.ports || []).map((p, idx) => ({ idx, pi: p[0], ch: p[1], plat: PV_CACHE.plats[p[0]] || `P${p[0]}`, short: `${shortPlat(PV_CACHE.plats[p[0]] || "")}·${p[1]}` }));
+          PV_CACHE.dateIdx = {};
+          PV_CACHE.dates.forEach((dt, i) => { PV_CACHE.dateIdx[dt] = i; });
+          const nPorts = PV_CACHE.portMeta.length;
+          const byDate = {};
+          const byDateStore = {};
+          (json.rows || []).forEach((r) => {
+            const dt = PV_CACHE.dates[r[0]];
+            const sn = PV_CACHE.storeNames[r[1]];
+            const pi = r[2];
+            const ord = Number(r[3]) || 0;
+            const rev = Number(r[4]) || 0;
+            const gross = Number(r[5]) || 0;
+            if (!dt || !sn || pi < 0 || pi >= nPorts) return;
+            if (!byDate[dt]) byDate[dt] = Array.from({ length: nPorts }, () => [0, 0, 0]);
+            byDate[dt][pi][0] += ord; byDate[dt][pi][1] += rev; byDate[dt][pi][2] += gross;
+            if (!byDateStore[dt]) byDateStore[dt] = {};
+            if (!byDateStore[dt][sn]) byDateStore[dt][sn] = Array.from({ length: nPorts }, () => [0, 0, 0]);
+            byDateStore[dt][sn][pi][0] += ord; byDateStore[dt][sn][pi][1] += rev; byDateStore[dt][sn][pi][2] += gross;
+          });
+          PV_CACHE.byDate = byDate;
+          PV_CACHE.byDateStore = byDateStore;
+          PV_CACHE.loading = false;
+          if (!S.varDate && PV_CACHE.dates.length) S.varDate = PV_CACHE.dates[PV_CACHE.dates.length - 1];
+          if (S.tab === "variance") render();
+        })
+        .catch((e) => {
+          PV_CACHE.loading = false;
+          PV_CACHE.err = String(e && e.message ? e.message : e);
+          if (S.tab === "variance") render();
+        });
+    }
+
+    function varAddDays(iso, delta) {
+      return new Date(Date.parse(iso + "T00:00:00Z") + delta * 86400000).toISOString().slice(0, 10);
+    }
+
+    function varPrevMonthSameDay(iso) {
+      const p = String(iso || "").split("-");
+      if (p.length !== 3) return "";
+      const y = Number(p[0]), m = Number(p[1]), d = Number(p[2]);
+      const py = m === 1 ? y - 1 : y;
+      const pm = m === 1 ? 12 : m - 1;
+      const lastDay = new Date(Date.UTC(py, pm, 0)).getUTCDate();
+      const pd = Math.min(d, lastDay);
+      return `${py}-${String(pm).padStart(2, "0")}-${String(pd).padStart(2, "0")}`;
+    }
+
+    function varDowLabel(iso) {
+      if (!iso) return "";
+      const names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+      return names[new Date(Date.parse(iso + "T00:00:00Z")).getUTCDay()] || "";
+    }
+
+    function varSpikeInfo(dt) {
+      const list = (RAW && RAW.meta && RAW.meta.spike_days) || [];
+      return list.find((s) => s.date === dt) || null;
+    }
+
+    function getCompareDates(anchorDate) {
+      const mk = (key, label, dt) => ({
+        key, label, date: dt, dow: varDowLabel(dt),
+        hasData: !!(dt && PV_CACHE.byDate[dt]),
+        spike: varSpikeInfo(dt),
+      });
+      return {
+        anchor: mk("cur", "当日", anchorDate),
+        dod: mk("dod", "昨日", varAddDays(anchorDate, -1)),
+        wow: mk("wow", "上周同日", varAddDays(anchorDate, -7)),
+        mom: mk("mom", "上月同日", varPrevMonthSameDay(anchorDate)),
+      };
+    }
+
+    function varFmtVal(v, metric, compact) {
+      if (v == null || !isFinite(v)) return "—";
+      if (metric === "ord") return `${nf(Math.round(v))}${compact ? "" : "单"}`;
+      if (compact) {
+        const a = Math.abs(v);
+        if (a >= 10000) return `${v < 0 ? "-" : ""}${(a / 10000).toFixed(2)}万`;
+        return `${v < 0 ? "-" : ""}${nf(a, 0)}`;
+      }
+      return wan(v, Math.abs(v) >= 10000 ? 2 : 0);
+    }
+
+    function varFmtDelta(d, metric, shortSign) {
+      if (d == null || !isFinite(d)) return "—";
+      const sign = d > 0 ? "+" : (d < 0 ? "-" : "");
+      const a = Math.abs(d);
+      if (metric === "ord") return `${sign}${nf(Math.round(a))}${shortSign ? "" : "单"}`;
+      if (a >= 10000) return `${sign}¥${(a / 10000).toFixed(2)}万`;
+      return `${sign}¥${nf(a, 0)}`;
+    }
+
+    function varFmtPct(cur, base) {
+      if (cur == null || base == null || !isFinite(cur) || !isFinite(base) || base <= 0) return null;
+      const r = (cur - base) / base;
+      const s = r > 0 ? "+" : "";
+      return `${s}${(Math.abs(r * 100) < 0.05 ? 0 : r * 100).toFixed(1)}%`;
+    }
+
+    function varDeltaCls(d) {
+      if (d == null || !isFinite(d) || Math.abs(d) < 0.5) return "delta-flat";
+      return d > 0 ? "delta-up" : "delta-dn";
+    }
+
+    function varPlatColor(pi) {
+      if (pi === 0) return cssVar("--c3", "#D97706"); // 美团
+      if (pi === 1) return cssVar("--c2", "#C83E2B"); // 淘宝
+      return cssVar("--c1", "#1C6E7D");               // 京东
+    }
+
+    function varMetricFromArr(arr, metric) {
+      if (!arr) return 0;
+      return metric === "ord" ? (Number(arr[0]) || 0) : (Number(arr[1]) || 0);
+    }
+
+    function varSumPorts(portArr) {
+      let ord = 0, rev = 0, gross = 0;
+      if (portArr) {
+        for (let i = 0; i < portArr.length; i++) {
+          ord += portArr[i][0] || 0; rev += portArr[i][1] || 0; gross += portArr[i][2] || 0;
+        }
+      }
+      return { ord, rev, gross };
+    }
+
+    // SVG Chart 1: 涨跌归因瀑布图（基准日 → ±平台/±8端口 → 当日）
+    function buildVarianceWaterfallSvg(baseLabel, baseVal, curVal, steps, metric) {
+      const okCol = cssVar("--ok", "#15803D");
+      const errCol = cssVar("--err", "#BE123C");
+      const tealCol = cssVar("--teal", "#1C6E7D");
+      const accCol = cssVar("--accent", "#C83E2B");
+      const ink2 = cssVar("--ink-2", "#4A5464");
+      const ink3 = cssVar("--ink-3", "#6E788A");
+      const gridCol = cssVar("--border", "rgba(20,24,31,0.10)");
+
+      const bars = [];
+      let run = baseVal;
+      bars.push({ label: baseLabel, y0: 0, y1: baseVal, val: baseVal, delta: null, kind: "base", color: tealCol, tip: `<b>${esc(baseLabel)}</b><br/>合计：${esc(varFmtVal(baseVal, metric))}` });
+      steps.forEach((st) => {
+        const y0 = run;
+        const y1 = run + st.delta;
+        run = y1;
+        bars.push({
+          label: st.label, y0: Math.min(y0, y1), y1: Math.max(y0, y1),
+          val: st.cur, delta: st.delta, kind: "step",
+          color: st.delta >= 0 ? okCol : errCol,
+          tip: `<b>${esc(st.fullLabel || st.label)}</b><br/>变动：${esc(varFmtDelta(st.delta, metric))}${st.pctStr ? ` (${esc(st.pctStr)})` : ""}<br/>当日：${esc(varFmtVal(st.cur, metric))}<br/>基准：${esc(varFmtVal(st.base, metric))}`,
+        });
+      });
+      bars.push({ label: "当日", y0: 0, y1: curVal, val: curVal, delta: curVal - baseVal, kind: "cur", color: accCol, tip: `<b>当日合计</b><br/>${esc(varFmtVal(curVal, metric))}<br/>总变动：${esc(varFmtDelta(curVal - baseVal, metric))}` });
+
+      const W = Math.max(560, bars.length * 78 + 90);
+      const H = 268;
+      const padL = 56, padR = 20, padT = 32, padB = 46;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      let yMax = Math.max(1, baseVal, curVal);
+      let yMin = 0;
+      bars.forEach((b) => { yMax = Math.max(yMax, b.y1); yMin = Math.min(yMin, b.y0); });
+      const span = Math.max(1, yMax - yMin);
+      const lo = yMin < 0 ? yMin - span * 0.08 : 0;
+      const hi = yMax + span * 0.14;
+      const sy = (v) => padT + (1 - (v - lo) / (hi - lo)) * plotH;
+
+      const stepW = plotW / bars.length;
+      const barW = Math.min(48, Math.max(22, stepW * 0.56));
+      let out = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="min-width:${Math.min(W, 600)}px;max-width:100%;height:auto;display:block;" role="img" aria-label="涨跌归因瀑布图">`;
+      for (let i = 0; i <= 4; i++) {
+        const tv = lo + (hi - lo) * (i / 4);
+        const y = sy(tv);
+        out += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${gridCol}" stroke-dasharray="${i === 0 ? "none" : "3,3"}"/>`;
+        out += `<text x="${padL - 7}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10.5" fill="${ink3}">${esc(varFmtVal(tv, metric, true))}</text>`;
+      }
+
+      let prevEndY = null;
+      bars.forEach((b, idx) => {
+        const cx = padL + stepW * (idx + 0.5);
+        const x = cx - barW / 2;
+        const yTop = sy(b.y1);
+        const yBot = sy(b.y0);
+        const bh = Math.max(2, yBot - yTop);
+        if (idx > 0 && idx < bars.length && prevEndY != null) {
+          const pxEnd = padL + stepW * (idx - 0.5) + barW / 2;
+          out += `<line x1="${pxEnd.toFixed(1)}" y1="${prevEndY.toFixed(1)}" x2="${x.toFixed(1)}" y2="${prevEndY.toFixed(1)}" stroke="${ink3}" stroke-opacity="0.4" stroke-dasharray="2,2"/>`;
+        }
+        out += `<rect class="chart-bar" x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="4" fill="${b.color}" data-tip="${esc(b.tip)}"/>`;
+        const lblVal = b.kind === "step" ? varFmtDelta(b.delta, metric, true) : varFmtVal(b.val, metric, true);
+        const txtCol = b.kind === "step" ? (b.delta >= 0 ? okCol : errCol) : ink2;
+        const lblY = b.kind === "step" && b.delta < 0 ? Math.min(H - padB - 4, yBot + 13) : Math.max(13, yTop - 6);
+        out += `<text x="${cx.toFixed(1)}" y="${lblY.toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="700" fill="${txtCol}">${esc(lblVal)}</text>`;
+        out += `<text x="${cx.toFixed(1)}" y="${H - padB + 16}" text-anchor="middle" font-size="10.5" font-weight="${b.kind === "step" ? 500 : 700}" fill="${ink2}">${esc(b.label)}</text>`;
+        if (b.kind === "step") {
+          const pctShort = b.delta >= 0 ? (steps[idx - 1].pctStr || "") : (steps[idx - 1].pctStr || "");
+          if (pctShort) out += `<text x="${cx.toFixed(1)}" y="${H - padB + 30}" text-anchor="middle" font-size="9.5" fill="${ink3}">${esc(pctShort)}</text>`;
+        }
+        prevEndY = b.kind === "step" ? (b.delta >= 0 ? yTop : yBot) : yTop;
+      });
+      out += `</svg>`;
+      return out;
+    }
+
+    // SVG Chart 2: 区域涨跌发散条形图（城市 / 负责人，可点击筛选门店）
+    function buildDivergingBarSvg(items, metric, pickedKey) {
+      if (!items.length) return `<div style="padding:26px;text-align:center;font-size:12.5px;color:var(--ink-3);">暂无区域对比数据</div>`;
+      const okCol = cssVar("--ok", "#15803D");
+      const errCol = cssVar("--err", "#BE123C");
+      const ink = cssVar("--ink", "#14181F");
+      const ink3 = cssVar("--ink-3", "#6E788A");
+      const gridCol = cssVar("--border-strong", "rgba(20,24,31,0.18)");
+      const accCol = cssVar("--accent", "#C83E2B");
+
+      const rowH = 29;
+      const W = 500;
+      const padL = 78, padR = 92, padT = 14, padB = 18;
+      const H = Math.max(160, padT + padB + items.length * rowH);
+      const plotW = W - padL - padR;
+      const midX = padL + plotW / 2;
+      const maxAbs = Math.max(1, ...items.map((x) => Math.abs(x.delta)));
+      const halfW = plotW / 2 - 4;
+
+      let out = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:100%;height:auto;display:block;" role="img" aria-label="区域涨跌发散条形图">`;
+      out += `<line x1="${midX.toFixed(1)}" y1="${padT - 4}" x2="${midX.toFixed(1)}" y2="${H - padB}" stroke="${gridCol}" stroke-width="1"/>`;
+      out += `<text x="${midX.toFixed(1)}" y="${padT - 5}" text-anchor="middle" font-size="9.5" fill="${ink3}">0</text>`;
+      items.forEach((it, idx) => {
+        const cy = padT + idx * rowH + rowH / 2;
+        const barH = 16;
+        const w = Math.max(2, (Math.abs(it.delta) / maxAbs) * halfW);
+        const x = it.delta >= 0 ? midX : midX - w;
+        const col = it.delta >= 0 ? okCol : errCol;
+        const isSel = pickedKey && pickedKey === it.key;
+        const tip = `<b>${esc(it.label)}</b>（${it.stores}店）<br/>变动：${esc(varFmtDelta(it.delta, metric))}${it.pctStr ? ` (${esc(it.pctStr)})` : ""}<br/>当日：${esc(varFmtVal(it.cur, metric))} · 基准：${esc(varFmtVal(it.base, metric))}<br/><span style="opacity:.75;">点击筛选该区域门店</span>`;
+        out += `<g class="chart-bar" style="cursor:pointer;" data-var-reg="${esc(it.key)}" data-tip="${esc(tip)}">`;
+        if (isSel) out += `<rect x="2" y="${(cy - rowH / 2 + 2).toFixed(1)}" width="${W - 4}" height="${rowH - 4}" rx="6" fill="${accCol}" fill-opacity="0.10" stroke="${accCol}" stroke-opacity="0.45"/>`;
+        out += `<rect x="2" y="${(cy - rowH / 2 + 2).toFixed(1)}" width="${W - 4}" height="${rowH - 4}" rx="6" fill="transparent"/>`;
+        out += `<text x="${padL - 8}" y="${(cy + 4).toFixed(1)}" text-anchor="end" font-size="11.5" font-weight="${isSel ? 700 : 600}" fill="${isSel ? accCol : ink}">${esc(it.label)}</text>`;
+        out += `<rect x="${x.toFixed(1)}" y="${(cy - barH / 2).toFixed(1)}" width="${w.toFixed(1)}" height="${barH}" rx="3.5" fill="${col}"/>`;
+        const valTxt = `${varFmtDelta(it.delta, metric, true)}${it.pctStr ? ` ${it.pctStr}` : ""}`;
+        out += `<text x="${W - 6}" y="${(cy + 4).toFixed(1)}" text-anchor="end" font-size="10.5" font-weight="600" fill="${col}">${esc(valTxt)}</text>`;
+        out += `</g>`;
+      });
+      out += `</svg>`;
+      return out;
+    }
+
+    // SVG Chart 3: 门店涨跌红黑榜（Top 8 增长 vs Top 8 下跌 + 主驱动端口）
+    function buildStoreTopMoversSvg(upTop, downTop, metric) {
+      const okCol = cssVar("--ok", "#15803D");
+      const errCol = cssVar("--err", "#BE123C");
+      const ink = cssVar("--ink", "#14181F");
+      const ink3 = cssVar("--ink-3", "#6E788A");
+      const surf3 = cssVar("--surface-3", "#F0EEE8");
+      const renderSide = (list, isUp, title) => {
+        if (!list.length) return `<div style="padding:18px;border-radius:10px;background:var(--surface-2);text-align:center;font-size:12px;color:var(--ink-3);">暂无${title}</div>`;
+        const maxAbs = Math.max(1, ...list.map((x) => Math.abs(x.delta)));
+        const rowH = 30, W = 500, padL = 104, padR = 136, padT = 8, padB = 6;
+        const H = padT + padB + list.length * rowH;
+        const plotW = W - padL - padR;
+        const col = isUp ? okCol : errCol;
+        let s = `<div style="min-width:0;"><div style="font-size:12px;font-weight:700;color:${col};margin-bottom:6px;display:flex;align-items:center;justify-content:space-between;"><span>${esc(title)}</span><span style="font-weight:500;color:var(--ink-3);font-size:11px;">点击下钻端口</span></div>`;
+        s += `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:100%;height:auto;display:block;" role="img" aria-label="${esc(title)}">`;
+        list.forEach((it, idx) => {
+          const cy = padT + idx * rowH + rowH / 2;
+          const bw = Math.max(3, (Math.abs(it.delta) / maxAbs) * plotW);
+          const drv = it.topDriver;
+          const drvStr = drv ? `${drv.short} ${varFmtDelta(drv.delta, metric, true)}` : "—";
+          const tip = `<b>${esc(maskName(it.name))}</b>（${esc(it.city)}·${esc(it.owner)}）<br/>净变动：${esc(varFmtDelta(it.delta, metric))}${it.pctStr ? ` (${esc(it.pctStr)})` : ""}<br/>主驱动端口：${esc(drvStr)}<br/>当日：${esc(varFmtVal(it.cur, metric))}`;
+          s += `<g class="chart-bar" style="cursor:pointer;" data-var-store="${esc(it.name)}" data-tip="${esc(tip)}">`;
+          s += `<rect x="0" y="${(cy - rowH / 2 + 1).toFixed(1)}" width="${W}" height="${rowH - 2}" rx="6" fill="transparent"/>`;
+          s += `<text x="${padL - 8}" y="${(cy + 4).toFixed(1)}" text-anchor="end" font-size="11.5" font-weight="600" fill="${ink}">${esc(maskName(it.name).slice(0, 7))}</text>`;
+          s += `<rect x="${padL}" y="${(cy - 8).toFixed(1)}" width="${plotW}" height="16" rx="3.5" fill="${surf3}"/>`;
+          s += `<rect x="${padL}" y="${(cy - 8).toFixed(1)}" width="${bw.toFixed(1)}" height="16" rx="3.5" fill="${col}"/>`;
+          s += `<text x="${padL + plotW + 8}" y="${(cy - 0.5).toFixed(1)}" font-size="10.5" font-weight="700" fill="${col}">${esc(varFmtDelta(it.delta, metric, true))}${it.pctStr ? ` (${esc(it.pctStr)})` : ""}</text>`;
+          s += `<text x="${padL + plotW + 8}" y="${(cy + 11).toFixed(1)}" font-size="9.5" fill="${ink3}">${esc(drvStr)}</text>`;
+          s += `</g>`;
+        });
+        s += `</svg></div>`;
+        return s;
+      };
+      return `<div class="g-2 stack-sm" style="gap:18px;">${renderSide(upTop, true, "涨幅 Top 8 门店")}${renderSide(downTop, false, "跌幅 Top 8 门店")}</div>`;
+    }
+
+    // SVG Chart 4: 8 大端口当日 vs 基准分组柱状图
+    function buildPortCompareSvg(portItems, baseLabel, metric) {
+      const baseBarCol = cssVar("--border-strong", "#94A3B8");
+      const okCol = cssVar("--ok", "#15803D");
+      const errCol = cssVar("--err", "#BE123C");
+      const ink2 = cssVar("--ink-2", "#4A5464");
+      const ink3 = cssVar("--ink-3", "#6E788A");
+      const gridCol = cssVar("--border", "rgba(20,24,31,0.10)");
+
+      const W = 820, H = 250;
+      const padL = 56, padR = 20, padT = 30, padB = 46;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const maxVal = Math.max(1, ...portItems.map((p) => Math.max(p.cur, p.base || 0)));
+      const yHi = maxVal * 1.18;
+      const sy = (v) => padT + (1 - v / yHi) * plotH;
+      const stepW = plotW / Math.max(1, portItems.length);
+      const bw = Math.min(24, stepW * 0.30);
+
+      let out = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="min-width:580px;max-width:100%;height:auto;display:block;" role="img" aria-label="8大端口当日与基准对比图">`;
+      for (let i = 0; i <= 4; i++) {
+        const tv = (yHi * i) / 4;
+        const y = sy(tv);
+        out += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${gridCol}" stroke-dasharray="${i === 0 ? "none" : "3,3"}"/>`;
+        out += `<text x="${padL - 7}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10.5" fill="${ink3}">${esc(varFmtVal(tv, metric, true))}</text>`;
+      }
+      portItems.forEach((p, idx) => {
+        const cx = padL + stepW * (idx + 0.5);
+        const col = varPlatColor(p.pi);
+        const bVal = p.base != null ? p.base : 0;
+        const yB = sy(bVal), yC = sy(p.cur), y0 = sy(0);
+        const tip = `<b>${esc(p.plat)} · ${esc(p.ch)}</b><br/>当日：${esc(varFmtVal(p.cur, metric))}<br/>${esc(baseLabel)}：${p.base != null ? esc(varFmtVal(p.base, metric)) : "—"}<br/>变动：${p.delta != null ? `${esc(varFmtDelta(p.delta, metric))}${p.pctStr ? ` (${esc(p.pctStr)})` : ""}` : "—"}<br/>当日毛利：${yuan(p.gross, 0)}（${p.gmPct != null ? pctRaw(p.gmPct) : "—"}）`;
+        out += `<g class="chart-bar" data-tip="${esc(tip)}">`;
+        out += `<rect x="${(cx - bw - 2).toFixed(1)}" y="${yB.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, y0 - yB).toFixed(1)}" rx="3" fill="${baseBarCol}" fill-opacity="0.72"/>`;
+        out += `<rect x="${(cx + 2).toFixed(1)}" y="${yC.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, y0 - yC).toFixed(1)}" rx="3" fill="${col}"/>`;
+        if (p.delta != null) {
+          const dCol = p.delta > 0 ? okCol : (p.delta < 0 ? errCol : ink3);
+          const lbl = p.pctStr ? p.pctStr : varFmtDelta(p.delta, metric, true);
+          out += `<text x="${cx.toFixed(1)}" y="${Math.max(13, Math.min(yB, yC) - 7).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="${dCol}">${esc(lbl)}</text>`;
+        }
+        out += `<text x="${cx.toFixed(1)}" y="${H - padB + 16}" text-anchor="middle" font-size="11" font-weight="600" fill="${ink2}">${esc(p.ch)}</text>`;
+        out += `<text x="${cx.toFixed(1)}" y="${H - padB + 30}" text-anchor="middle" font-size="9.5" fill="${ink3}">${esc(shortPlat(p.plat))}</text>`;
+        out += `</g>`;
+      });
+      out += `</svg>`;
+      return out;
+    }
+
+    function renderVariance() {
+      ensureDailyPorts();
+      if (PV_CACHE.err) {
+        return `<div class="card" style="padding:28px;text-align:center;">
+          <h2 class="card-title" style="color:var(--err);margin-bottom:8px;">日度端口立方体加载失败</h2>
+          <p style="font-size:13px;color:var(--ink-2);margin:0 0 12px;">${esc(PV_CACHE.err)}（若为本地双击 <code>file://</code> 打开，请通过 GitHub Pages 或本地 HTTP 服务访问 <code>./data/daily_ports.json</code>）</p>
+          <button type="button" class="btn btn-primary btn-sm" id="btnVarRetry">重试加载</button>
+        </div>`;
+      }
+      if (!PV_CACHE.data) {
+        return `<div class="card" style="padding:40px;text-align:center;color:var(--ink-2);">
+          <div style="font-size:15px;font-weight:700;margin-bottom:6px;">正在加载日度涨跌归因立方体…</div>
+          <div style="font-size:12.5px;color:var(--ink-3);">读取 <code>daily_ports.json</code>（约 418 KB · 60 天 × 53 店 × 8 大端口）</div>
+        </div>`;
+      }
+
+      const dates = PV_CACHE.dates;
+      if (!dates.length) return `<div class="card" style="padding:36px;text-align:center;">暂无日度端口数据</div>`;
+      if (!S.varDate || !PV_CACHE.byDate[S.varDate]) S.varDate = dates[dates.length - 1];
+      const anchor = S.varDate;
+      const curIdx = PV_CACHE.dateIdx[anchor];
+      const metric = S.varMetric === "ord" ? "ord" : "net";
+      const cmp = getCompareDates(anchor);
+      const baseMeta = cmp[S.varBase] || cmp.dod;
+      const baseDate = baseMeta.date;
+      const portMeta = PV_CACHE.portMeta;
+      const nPorts = portMeta.length;
+
+      // Canonical store metadata map from RAW.stores
+      const rawStoreMap = new Map();
+      (RAW.stores || []).forEach((s) => rawStoreMap.set(s.name, s));
+
+      const brandCurPorts = PV_CACHE.byDate[anchor] || null;
+      const brandCmp = (k) => {
+        const dt = cmp[k].date;
+        const pArr = dt && PV_CACHE.byDate[dt] ? PV_CACHE.byDate[dt] : null;
+        if (!pArr) return { has: false, val: null, gross: null, delta: null, pctStr: null, ports: null };
+        const tot = varSumPorts(pArr);
+        const val = metric === "ord" ? tot.ord : tot.rev;
+        const cVal = metric === "ord" ? brandCurTot.ord : brandCurTot.rev;
+        return { has: true, val, gross: tot.gross, delta: cVal - val, pctStr: varFmtPct(cVal, val), ports: pArr };
+      };
+      const brandCurTot = varSumPorts(brandCurPorts);
+      const brandCurVal = metric === "ord" ? brandCurTot.ord : brandCurTot.rev;
+      const bDod = brandCmp("dod"), bWow = brandCmp("wow"), bMom = brandCmp("mom");
+      const activeBrandBase = S.varBase === "wow" ? bWow : (S.varBase === "mom" ? bMom : bDod);
+
+      // Spike warning check
+      const spikeHits = [];
+      if (cmp.anchor.spike) spikeHits.push(`当日 ${anchor}（${cmp.anchor.spike.ratio}×峰值）`);
+      ["dod", "wow", "mom"].forEach((k) => {
+        if (cmp[k].spike) spikeHits.push(`${cmp[k].label} ${cmp[k].date}（${cmp[k].spike.ratio}×峰值）`);
+      });
+
+      // Waterfall steps (3 platforms or 8 ports)
+      const wfSteps = [];
+      if (activeBrandBase.has && activeBrandBase.ports) {
+        if (S.varWfMode === "plat") {
+          for (let pi = 0; pi < 3; pi++) {
+            let cV = 0, bV = 0;
+            portMeta.forEach((pm) => {
+              if (pm.pi !== pi) return;
+              cV += varMetricFromArr(brandCurPorts && brandCurPorts[pm.idx], metric);
+              bV += varMetricFromArr(activeBrandBase.ports[pm.idx], metric);
+            });
+            wfSteps.push({ label: shortPlat(PV_CACHE.plats[pi]), fullLabel: PV_CACHE.plats[pi], cur: cV, base: bV, delta: cV - bV, pctStr: varFmtPct(cV, bV) });
+          }
+        } else {
+          portMeta.forEach((pm) => {
+            const cV = varMetricFromArr(brandCurPorts && brandCurPorts[pm.idx], metric);
+            const bV = varMetricFromArr(activeBrandBase.ports[pm.idx], metric);
+            wfSteps.push({ label: `${shortPlat(pm.plat)}·${pm.ch}`, fullLabel: `${pm.plat} · ${pm.ch}`, cur: cV, base: bV, delta: cV - bV, pctStr: varFmtPct(cV, bV) });
+          });
+        }
+      }
+
+      // Build Store Variance Matrix (L3 -> L4 -> L5 -> L6)
+      const curStMap = PV_CACHE.byDateStore[anchor] || {};
+      const dodStMap = cmp.dod.hasData ? (PV_CACHE.byDateStore[cmp.dod.date] || {}) : null;
+      const wowStMap = cmp.wow.hasData ? (PV_CACHE.byDateStore[cmp.wow.date] || {}) : null;
+      const momStMap = cmp.mom.hasData ? (PV_CACHE.byDateStore[cmp.mom.date] || {}) : null;
+      const actStMap = S.varBase === "wow" ? wowStMap : (S.varBase === "mom" ? momStMap : dodStMap);
+
+      const allStoreNames = new Set(Object.keys(curStMap));
+      if (actStMap) Object.keys(actStMap).forEach((sn) => allStoreNames.add(sn));
+      const storeRows = [];
+      allStoreNames.forEach((name) => {
+        const rs = rawStoreMap.get(name);
+        const city = rs ? normCity(rs.city) : "未标注";
+        const owner = rs ? normOwner(rs.owner) : "未分配";
+        const rawIdx = rs ? rs.i : -1;
+        const cArr = curStMap[name] || null;
+        const dArr = dodStMap ? (dodStMap[name] || null) : null;
+        const wArr = wowStMap ? (wowStMap[name] || null) : null;
+        const mArr = momStMap ? (momStMap[name] || null) : null;
+        const bArr = actStMap ? (actStMap[name] || null) : null;
+
+        const cTot = varSumPorts(cArr);
+        const cVal = metric === "ord" ? cTot.ord : cTot.rev;
+        const calcB = (arr, mapExists) => {
+          if (!mapExists) return { val: null, delta: null, pct: null, pctStr: null };
+          const bt = varSumPorts(arr);
+          const bv = metric === "ord" ? bt.ord : bt.rev;
+          const pctNum = bv > 0 ? (cVal - bv) / bv : null;
+          return { val: bv, delta: cVal - bv, pct: pctNum, pctStr: varFmtPct(cVal, bv) };
+        };
+        const dod = calcB(dArr, !!dodStMap);
+        const wow = calcB(wArr, !!wowStMap);
+        const mom = calcB(mArr, !!momStMap);
+        const act = S.varBase === "wow" ? wow : (S.varBase === "mom" ? mom : dod);
+
+        const platDeltas = [0, 0, 0];
+        let topDriver = null;
+        if (actStMap) {
+          portMeta.forEach((pm) => {
+            const cv = varMetricFromArr(cArr && cArr[pm.idx], metric);
+            const bv = varMetricFromArr(bArr && bArr[pm.idx], metric);
+            const dv = cv - bv;
+            platDeltas[pm.pi] += dv;
+            if (!topDriver || Math.abs(dv) > Math.abs(topDriver.delta)) {
+              topDriver = { short: pm.short, plat: pm.plat, ch: pm.ch, delta: dv, pi: pm.pi };
+            }
+          });
+        }
+        storeRows.push({
+          name, city, owner, rawIdx, cur: cVal, ord: cTot.ord, rev: cTot.rev, gross: cTot.gross,
+          dod, wow, mom, act, platDeltas,
+          topDriver: topDriver && Math.abs(topDriver.delta) > 0.5 ? topDriver : null,
+        });
+      });
+
+      // Regional aggregation (L2)
+      const regMap = new Map();
+      storeRows.forEach((r) => {
+        const key = S.varRegMode === "owner" ? r.owner : r.city;
+        if (!regMap.has(key)) regMap.set(key, { key, label: key, stores: 0, cur: 0, base: 0, hasBase: !!actStMap });
+        const g = regMap.get(key);
+        g.stores += 1; g.cur += r.cur;
+        if (r.act.val != null) g.base += r.act.val;
+      });
+      const regList = [...regMap.values()].map((g) => ({
+        ...g, delta: g.hasBase ? g.cur - g.base : 0, pctStr: g.hasBase ? varFmtPct(g.cur, g.base) : null,
+      })).sort((a, b) => b.delta - a.delta);
+
+      // Top Movers (L3)
+      const moversValid = actStMap ? storeRows.filter((r) => Math.abs(r.act.delta || 0) > 0.5) : [];
+      const upTop = moversValid.filter((r) => r.act.delta > 0).sort((a, b) => b.act.delta - a.act.delta).slice(0, 8).map((r) => ({ ...r, delta: r.act.delta, pctStr: r.act.pctStr }));
+      const downTop = moversValid.filter((r) => r.act.delta < 0).sort((a, b) => a.act.delta - b.act.delta).slice(0, 8).map((r) => ({ ...r, delta: r.act.delta, pctStr: r.act.pctStr }));
+
+      // Filtered & sorted store table
+      const q = (S.varStoreSearch || "").trim().toLowerCase();
+      let tableRows = storeRows.filter((r) => {
+        if (S.varRegPick) {
+          const rk = S.varRegMode === "owner" ? r.owner : r.city;
+          if (rk !== S.varRegPick) return false;
+        }
+        if (S.varStoreFilter === "up" && !(r.act.delta > 0)) return false;
+        if (S.varStoreFilter === "dn" && !(r.act.delta < 0)) return false;
+        if (q && !r.name.toLowerCase().includes(q) && !r.city.toLowerCase().includes(q) && !r.owner.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      const sorters = {
+        drop: (a, b) => (a.act.delta ?? 1e12) - (b.act.delta ?? 1e12),
+        gain: (a, b) => (b.act.delta ?? -1e12) - (a.act.delta ?? -1e12),
+        cur: (a, b) => b.cur - a.cur,
+        dodPct: (a, b) => (a.dod.pct ?? 1e12) - (b.dod.pct ?? 1e12),
+        wowPct: (a, b) => (a.wow.pct ?? 1e12) - (b.wow.pct ?? 1e12),
+        momPct: (a, b) => (a.mom.pct ?? 1e12) - (b.mom.pct ?? 1e12),
+      };
+      tableRows.sort(sorters[S.varStoreSort] || sorters.drop);
+
+      // Selected Store vs Full Brand scope for #varPortPanel (L4 -> L5 -> L6)
+      const selName = S.varSelectedStore && allStoreNames.has(S.varSelectedStore) ? S.varSelectedStore : "";
+      const selMeta = selName ? rawStoreMap.get(selName) : null;
+      const scopeCur = selName ? (curStMap[selName] || null) : brandCurPorts;
+      const scopeDod = selName ? (dodStMap ? (dodStMap[selName] || null) : null) : (bDod.ports || null);
+      const scopeWow = selName ? (wowStMap ? (wowStMap[selName] || null) : null) : (bWow.ports || null);
+      const scopeMom = selName ? (momStMap ? (momStMap[selName] || null) : null) : (bMom.ports || null);
+      const scopeAct = S.varBase === "wow" ? scopeWow : (S.varBase === "mom" ? scopeMom : scopeDod);
+      const scopeHasAct = S.varBase === "wow" ? !!wowStMap : (S.varBase === "mom" ? !!momStMap : !!dodStMap);
+      const scopeTotCur = varSumPorts(scopeCur);
+      const scopeCurVal = metric === "ord" ? scopeTotCur.ord : scopeTotCur.rev;
+
+      const portItems = portMeta.map((pm) => {
+        const cArr = scopeCur && scopeCur[pm.idx];
+        const ord = cArr ? cArr[0] : 0;
+        const rev = cArr ? cArr[1] : 0;
+        const gross = cArr ? cArr[2] : 0;
+        const curV = metric === "ord" ? ord : rev;
+        const mkB = (arr, exists) => {
+          if (!exists) return { val: null, delta: null, pctStr: null };
+          const bv = varMetricFromArr(arr && arr[pm.idx], metric);
+          return { val: bv, delta: curV - bv, pctStr: varFmtPct(curV, bv) };
+        };
+        const dB = mkB(scopeDod, !!dodStMap);
+        const wB = mkB(scopeWow, !!wowStMap);
+        const mB = mkB(scopeMom, !!momStMap);
+        const aB = S.varBase === "wow" ? wB : (S.varBase === "mom" ? mB : dB);
+        return {
+          ...pm, ord, rev, gross, gmPct: rev > 0 ? (gross / rev) * 100 : null,
+          cur: curV, base: aB.val, delta: aB.delta, pctStr: aB.pctStr,
+          dod: dB, wow: wB, mom: mB, share: scopeCurVal > 0 ? curV / scopeCurVal : 0,
+        };
+      });
+
+      const platCards = [0, 1, 2].map((pi) => {
+        const subs = portItems.filter((p) => p.pi === pi);
+        const curV = subs.reduce((s, p) => s + p.cur, 0);
+        const rev = subs.reduce((s, p) => s + p.rev, 0);
+        const gross = subs.reduce((s, p) => s + p.gross, 0);
+        const mkSum = (key, exists) => {
+          if (!exists) return { val: null, delta: null, pctStr: null };
+          const bv = subs.reduce((s, p) => s + (p[key].val || 0), 0);
+          return { val: bv, delta: curV - bv, pctStr: varFmtPct(curV, bv) };
+        };
+        const dB = mkSum("dod", !!dodStMap), wB = mkSum("wow", !!wowStMap), mB = mkSum("mom", !!momStMap);
+        const aB = S.varBase === "wow" ? wB : (S.varBase === "mom" ? mB : dB);
+        return {
+          pi, plat: PV_CACHE.plats[pi], subs, cur: curV, rev, gross,
+          gmPct: rev > 0 ? (gross / rev) * 100 : null,
+          share: scopeCurVal > 0 ? curV / scopeCurVal : 0,
+          act: aB, dod: dB, wow: wB, mom: mB,
+        };
+      });
+
+      const kpiCard = (key, title, obj, cmpInfo, isActive) => {
+        const dCls = obj.has ? varDeltaCls(obj.delta) : "delta-flat";
+        const spikeTag = cmpInfo.spike ? ` <span class="badge b-warn" style="font-size:10px;padding:1px 5px;">冬至峰值日</span>` : "";
+        return `<div class="kpi var-kpi ${isActive ? "is-on" : ""}" data-var-base="${key}">
+          <div class="kpi-top">
+            <span class="kpi-label">${esc(title)}${spikeTag}</span>
+            <span class="badge ${isActive ? "b-err" : "b-mute"}" style="font-size:10px;padding:1px 5px;">${isActive ? "当前基准" : "点击切换"}</span>
+          </div>
+          <div class="kpi-mid">
+            <div class="kpi-val ${dCls}">${obj.has ? esc(varFmtDelta(obj.delta, metric)) : "—"}</div>
+          </div>
+          <div class="kpi-foot">
+            <span class="${dCls}">${obj.has && obj.pctStr ? esc(obj.pctStr) : (obj.has ? "新起量" : "无历史数据")}</span>
+            <span class="kpi-sub">${esc(cmpInfo.date)} ${esc(cmpInfo.dow)}${obj.has ? ` · ${esc(varFmtVal(obj.val, metric, true))}` : ""}</span>
+          </div>
+        </div>`;
+      };
+
+      return `
+        <div class="crumb">
+          <span class="on">L1 品牌总盘</span><span>›</span>
+          <span>L2 ${S.varRegMode === "owner" ? "负责人" : "城市"}${S.varRegPick ? ` (${esc(S.varRegPick)})` : ""}</span><span>›</span>
+          <span>L3 门店</span><span>›</span>
+          <span>L4 ${selName ? esc(maskName(selName)) : "全品牌"}</span><span>›</span>
+          <span>L5 平台 › L6 8 大端口</span>
+          <span class="badge b-mute" style="margin-left:auto;">订单级端口口径 · 覆盖 ${dates[0]} ~ ${dates[dates.length - 1]}</span>
+        </div>
+
+        <div class="var-ctrl-bar">
+          <div class="flt-group">
+            <span class="flt-label">分析日期</span>
+            <button type="button" class="btn btn-sm" id="btnVarPrev" ${curIdx <= 0 ? "disabled style='opacity:.4;cursor:not-allowed;'" : ""}>◀ 前一天</button>
+            <input type="date" id="varDateInput" class="ctrl" value="${esc(anchor)}" min="${esc(dates[0])}" max="${esc(dates[dates.length - 1])}" />
+            <button type="button" class="btn btn-sm" id="btnVarNext" ${curIdx >= dates.length - 1 ? "disabled style='opacity:.4;cursor:not-allowed;'" : ""}>后一天 ▶</button>
+            <span class="badge b-mute">${esc(varDowLabel(anchor))}</span>
+          </div>
+          <div class="flt-group">
+            <span class="flt-label">主基准</span>
+            <div class="seg">
+              <button type="button" data-var-base="dod" class="${S.varBase === "dod" ? "on" : ""}">昨日 DoD</button>
+              <button type="button" data-var-base="wow" class="${S.varBase === "wow" ? "on" : ""}">上周同日 WoW</button>
+              <button type="button" data-var-base="mom" class="${S.varBase === "mom" ? "on" : ""}">上月同日 MoM</button>
+            </div>
+            <span class="flt-label">指标</span>
+            <div class="seg">
+              <button type="button" data-var-metric="net" class="${metric === "net" ? "on" : ""}">订单收入</button>
+              <button type="button" data-var-metric="ord" class="${metric === "ord" ? "on" : ""}">订单量</button>
+            </div>
+          </div>
+        </div>
+
+        ${spikeHits.length ? `<div class="verdict verdict-warn">
+          <div class="verdict-head">
+            <div class="verdict-title"><span>⚠️ 极端峰值日对比提醒</span><span class="badge b-warn">防误判</span></div>
+            <span style="font-size:12px;color:var(--ink-2);">当前涉及 ${esc(spikeHits.join("、"))}</span>
+          </div>
+          <div style="font-size:12.5px;color:var(--ink-2);line-height:1.5;">
+            冬至（12-22）成交额达到平日约 <b>7×</b>，与其对比时涨跌幅会明显失真。建议切至<b>昨日 DoD</b>或<b>上月同日 MoM</b>观察常态经营波动，或点击 <code>◀ 前一天</code> 查看非冬至周期。
+          </div>
+        </div>` : ""}
+
+        <div class="g-4">
+          <div class="kpi">
+            <div class="kpi-top">
+              <span class="kpi-label">当日品牌${metric === "ord" ? "订单量" : "订单收入"}</span>
+              <span class="badge b-ok" style="font-size:10px;padding:1px 5px;">${nf(Object.keys(curStMap).length)} 店活跃</span>
+            </div>
+            <div class="kpi-mid">
+              <div class="kpi-val">${esc(varFmtVal(brandCurVal, metric))}</div>
+            </div>
+            <div class="kpi-foot">
+              <span class="kpi-sub">毛利 ${wan(brandCurTot.gross, 2)}（${brandCurTot.rev > 0 ? pctRaw((brandCurTot.gross / brandCurTot.rev) * 100) : "—"}）</span>
+              <span class="kpi-sub">${metric === "ord" ? wan(brandCurTot.rev, 2) : `${nf(brandCurTot.ord)}单`}</span>
+            </div>
+          </div>
+          ${kpiCard("dod", "较昨日 (DoD)", bDod, cmp.dod, S.varBase === "dod")}
+          ${kpiCard("wow", "较上周同日 (WoW)", bWow, cmp.wow, S.varBase === "wow")}
+          ${kpiCard("mom", "较上月同日 (MoM)", bMom, cmp.mom, S.varBase === "mom")}
+        </div>
+
+        <div class="g-12">
+          <div class="card span-7">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">L1→L${S.varWfMode === "plat" ? "5 平台" : "6 端口"} · 涨跌归因瀑布图</h2>
+                <p class="card-sub">${esc(baseMeta.label)}（${esc(baseDate)}）→ 当日（${esc(anchor)}）｜净变动 ${activeBrandBase.has ? `${esc(varFmtDelta(activeBrandBase.delta, metric))}（${esc(activeBrandBase.pctStr || "—")}）` : "暂无基准数据"}</p>
+              </div>
+              <div class="seg">
+                <button type="button" data-var-wf="plat" class="${S.varWfMode === "plat" ? "on" : ""}">按 3 平台</button>
+                <button type="button" data-var-wf="port" class="${S.varWfMode === "port" ? "on" : ""}">按 8 端口</button>
+              </div>
+            </div>
+            ${activeBrandBase.has ? `<div class="chart-scroll">${buildVarianceWaterfallSvg(`${baseMeta.label} ${baseDate.slice(5)}`, activeBrandBase.val, brandCurVal, wfSteps, metric)}</div>
+            <div class="legend" style="margin-top:8px;">
+              <span class="legend-item"><span class="legend-sw" style="background:var(--teal);"></span>基准日</span>
+              <span class="legend-item"><span class="legend-sw" style="background:var(--ok);"></span>正向拉动</span>
+              <span class="legend-item"><span class="legend-sw" style="background:var(--err);"></span>拖累下跌</span>
+              <span class="legend-item"><span class="legend-sw" style="background:var(--accent);"></span>当日合计</span>
+            </div>` : `<div style="padding:36px;text-align:center;font-size:13px;color:var(--ink-3);">所选基准日 ${esc(baseDate)} 超出端口立方体范围（${esc(dates[0])} 起），请切换对比周期或日期。</div>`}
+          </div>
+
+          <div class="card span-5">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">L2 区域涨跌发散图</h2>
+                <p class="card-sub">按${S.varRegMode === "owner" ? "负责人" : "城市"}汇总${S.varRegPick ? ` · 已筛「${esc(S.varRegPick)}」` : " · 点击条形筛选门店"}</p>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                ${S.varRegPick ? `<button type="button" class="btn btn-sm" id="btnVarRegClear">清除筛选</button>` : ""}
+                <div class="seg">
+                  <button type="button" data-var-regmode="city" class="${S.varRegMode === "city" ? "on" : ""}">城市</button>
+                  <button type="button" data-var-regmode="owner" class="${S.varRegMode === "owner" ? "on" : ""}">负责人</button>
+                </div>
+              </div>
+            </div>
+            ${buildDivergingBarSvg(regList, metric, S.varRegPick)}
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">L3 门店涨跌红黑榜（含主驱动端口）</h2>
+              <p class="card-sub">对比 ${esc(baseMeta.label)} ${esc(baseDate)}｜直接标注拉动或拖累该门店最大的单个平台端口</p>
+            </div>
+            <span class="badge b-mute">${esc(upTop.length)} 涨 · ${esc(downTop.length)} 跌（各取前 8）</span>
+          </div>
+          ${actStMap ? buildStoreTopMoversSvg(upTop, downTop, metric) : `<div style="padding:26px;text-align:center;color:var(--ink-3);font-size:12.5px;">暂无 ${esc(baseDate)} 门店对比数据</div>`}
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">L3→L4 门店涨跌归因矩阵（三基准 + 分平台拆解）</h2>
+              <p class="card-sub">共 ${nf(tableRows.length)} 家门店${S.varRegPick ? `（区域：${esc(S.varRegPick)}）` : ""} · 点击任意门店行展开下方「平台 & 8 端口」拆解</p>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:7px;">
+              <input id="varStoreSearch" type="search" class="ctrl" style="width:150px;" placeholder="搜门店 / 城市 / 负责人" value="${esc(S.varStoreSearch)}" />
+              <div class="seg">
+                <button type="button" data-var-sf="all" class="${S.varStoreFilter === "all" ? "on" : ""}">全部</button>
+                <button type="button" data-var-sf="up" class="${S.varStoreFilter === "up" ? "on" : ""}">增长</button>
+                <button type="button" data-var-sf="dn" class="${S.varStoreFilter === "dn" ? "on" : ""}">下跌</button>
+              </div>
+              <select id="varStoreSort" class="ctrl">
+                <option value="drop" ${S.varStoreSort === "drop" ? "selected" : ""}>按主基准跌幅</option>
+                <option value="gain" ${S.varStoreSort === "gain" ? "selected" : ""}>按主基准涨幅</option>
+                <option value="cur" ${S.varStoreSort === "cur" ? "selected" : ""}>按当日业绩</option>
+                <option value="dodPct" ${S.varStoreSort === "dodPct" ? "selected" : ""}>按昨日 DoD%</option>
+                <option value="wowPct" ${S.varStoreSort === "wowPct" ? "selected" : ""}>按上周 WoW%</option>
+                <option value="momPct" ${S.varStoreSort === "momPct" ? "selected" : ""}>按上月 MoM%</option>
+              </select>
+            </div>
+          </div>
+          <div class="tbl-wrap" style="max-height:420px;overflow-y:auto;">
+            <table class="dt">
+              <thead style="position:sticky;top:0;z-index:2;">
+                <tr>
+                  <th>门店（城市 · 负责人）</th>
+                  <th class="num">当日</th>
+                  <th class="num">昨日 DoD</th>
+                  <th class="num">上周 WoW</th>
+                  <th class="num">上月 MoM</th>
+                  <th class="num">美团 Δ</th>
+                  <th class="num">淘宝 Δ</th>
+                  <th class="num">京东 Δ</th>
+                  <th>主驱动端口</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${tableRows.length ? tableRows.map((r) => {
+                  const isSel = selName === r.name;
+                  const cellDelta = (o) => o.val == null ? `<span class="tbl-meta">—</span>` : `<div class="${varDeltaCls(o.delta)}" style="font-weight:600;">${esc(varFmtDelta(o.delta, metric, true))}</div><div class="tbl-meta">${esc(o.pctStr || "新起量")}</div>`;
+                  const cellPlat = (dv) => !actStMap ? `<span class="tbl-meta">—</span>` : `<span class="${varDeltaCls(dv)}" style="font-weight:600;">${esc(varFmtDelta(dv, metric, true))}</span>`;
+                  const drv = r.topDriver;
+                  return `<tr class="clickable ${isSel ? "var-row-sel" : ""}" data-var-store="${esc(r.name)}">
+                    <td>
+                      <div class="tbl-name">${esc(maskName(r.name))}</div>
+                      <div class="tbl-meta">${esc(r.city)} · ${esc(r.owner)}</div>
+                    </td>
+                    <td class="num"><b>${esc(varFmtVal(r.cur, metric, true))}</b><div class="tbl-meta">${metric === "ord" ? wan(r.rev, 1) : `${nf(r.ord)}单`}</div></td>
+                    <td class="num">${cellDelta(r.dod)}</td>
+                    <td class="num">${cellDelta(r.wow)}</td>
+                    <td class="num">${cellDelta(r.mom)}</td>
+                    <td class="num">${cellPlat(r.platDeltas[0])}</td>
+                    <td class="num">${cellPlat(r.platDeltas[1])}</td>
+                    <td class="num">${cellPlat(r.platDeltas[2])}</td>
+                    <td>${drv ? `<span class="var-chip-drv ${drv.delta >= 0 ? "up" : "dn"}">${esc(drv.short)} ${esc(varFmtDelta(drv.delta, metric, true))}</span>` : `<span class="var-chip-drv flat">持平</span>`}</td>
+                  </tr>`;
+                }).join("") : `<tr><td colspan="9" style="text-align:center;padding:24px;color:var(--ink-3);">当前筛选下无匹配门店</td></tr>`}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="varPortPanel">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span>L4→L6 平台与 8 大端口涨跌拆解</span>
+                <span class="var-scope-badge">${selName ? `单店：${esc(maskName(selName))}` : "全品牌总盘"}</span>
+              </h2>
+              <p class="card-sub">${selName && selMeta ? `${esc(normCity(selMeta.city))} · ${esc(normOwner(selMeta.owner))} ｜ ` : ""}对比基准：${esc(baseMeta.label)} ${esc(baseDate)} vs 当日 ${esc(anchor)}（点击上方门店行切换视角）</p>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+              ${selName ? `<button type="button" class="btn btn-sm" id="btnVarScopeBrand">切回全品牌</button>` : ""}
+              ${selName && selMeta ? `<button type="button" class="btn btn-sm" data-open-store="${selMeta.i}">去 L4 单店体检</button>` : ""}
+              ${selName ? `<button type="button" class="btn btn-sm btn-primary" data-open-orders-store="${esc(selName)}">去 L7 逐笔订单</button>` : ""}
+            </div>
+          </div>
+
+          <div class="g-3" style="margin-bottom:14px;">
+            ${platCards.map((pc) => {
+              const pCol = varPlatColor(pc.pi);
+              const dCls = pc.act.delta != null ? varDeltaCls(pc.act.delta) : "delta-flat";
+              return `<div class="var-plat-card">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                  <div style="display:flex;align-items:center;gap:7px;">
+                    <span style="width:9px;height:9px;border-radius:3px;background:${pCol};display:inline-block;"></span>
+                    <b style="font-size:14px;">${esc(pc.plat)}</b>
+                  </div>
+                  <span class="badge b-mute">${pct(pc.share)} 占比</span>
+                </div>
+                <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <span style="font-size:20px;font-weight:750;">${esc(varFmtVal(pc.cur, metric))}</span>
+                  <span class="${dCls}" style="font-size:13px;font-weight:700;">${pc.act.delta != null ? `${esc(varFmtDelta(pc.act.delta, metric))}${pc.act.pctStr ? ` (${esc(pc.act.pctStr)})` : ""}` : "—"}</span>
+                </div>
+                <div style="font-size:11.5px;color:var(--ink-3);display:flex;flex-wrap:wrap;gap:6px 12px;">
+                  <span>DoD <b class="${pc.dod.delta != null ? varDeltaCls(pc.dod.delta) : ""}">${pc.dod.pctStr ? esc(pc.dod.pctStr) : "—"}</b></span>
+                  <span>WoW <b class="${pc.wow.delta != null ? varDeltaCls(pc.wow.delta) : ""}">${pc.wow.pctStr ? esc(pc.wow.pctStr) : "—"}</b></span>
+                  <span>MoM <b class="${pc.mom.delta != null ? varDeltaCls(pc.mom.delta) : ""}">${pc.mom.pctStr ? esc(pc.mom.pctStr) : "—"}</b></span>
+                  <span>毛利率 <b>${pc.gmPct != null ? pctRaw(pc.gmPct) : "—"}</b></span>
+                </div>
+                <div class="var-port-pills">
+                  ${pc.subs.map((sp) => {
+                    const cls = sp.delta == null || Math.abs(sp.delta) < 0.5 ? "" : (sp.delta > 0 ? "up" : "dn");
+                    return `<span class="var-port-pill ${cls}" title="当日 ${esc(varFmtVal(sp.cur, metric))} / 基准 ${sp.base != null ? esc(varFmtVal(sp.base, metric)) : "—"}">${esc(sp.ch)} <b>${sp.delta != null ? esc(varFmtDelta(sp.delta, metric, true)) : "—"}</b></span>`;
+                  }).join("")}
+                </div>
+              </div>`;
+            }).join("")}
+          </div>
+
+          <div style="margin-bottom:14px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+              <span style="font-size:12.5px;font-weight:700;color:var(--ink);">8 大端口 · 当日 vs ${esc(baseMeta.label)}（${esc(baseDate)}）</span>
+              <div class="legend">
+                <span class="legend-item"><span class="legend-sw" style="background:var(--border-strong);"></span>${esc(baseMeta.label)}</span>
+                <span class="legend-item"><span class="legend-sw" style="background:var(--c3);"></span>美团</span>
+                <span class="legend-item"><span class="legend-sw" style="background:var(--c2);"></span>淘宝</span>
+                <span class="legend-item"><span class="legend-sw" style="background:var(--c1);"></span>京东</span>
+              </div>
+            </div>
+            <div class="chart-scroll">${buildPortCompareSvg(portItems, baseMeta.label, metric)}</div>
+          </div>
+
+          <div class="tbl-wrap">
+            <table class="dt">
+              <thead>
+                <tr>
+                  <th>平台 · 端口</th>
+                  <th class="num">当日订单</th>
+                  <th class="num">当日收入</th>
+                  <th class="num">当日毛利 / 毛利率</th>
+                  <th class="num">较昨日 DoD</th>
+                  <th class="num">较上周 WoW</th>
+                  <th class="num">较上月 MoM</th>
+                  <th class="num">占比</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${portItems.map((p) => {
+                  const cd = (o) => o.val == null ? `<span class="tbl-meta">—</span>` : `<span class="${varDeltaCls(o.delta)}" style="font-weight:600;">${esc(varFmtDelta(o.delta, metric, true))}</span><div class="tbl-meta">${esc(o.pctStr || (p.cur > 0 ? "新起量" : "0"))}</div>`;
+                  return `<tr>
+                    <td><span style="display:inline-block;width:7px;height:7px;border-radius:2px;background:${varPlatColor(p.pi)};margin-right:6px;"></span><b>${esc(shortPlat(p.plat))}</b> · ${esc(p.ch)}</td>
+                    <td class="num">${nf(p.ord)}</td>
+                    <td class="num"><b>${wan(p.rev, p.rev >= 10000 ? 2 : 0)}</b></td>
+                    <td class="num">${yuan(p.gross, 0)} <span class="badge ${p.gmPct == null ? "b-mute" : (p.gmPct >= 48 ? "b-ok" : (p.gmPct >= 38 ? "b-warn" : "b-err"))}">${p.gmPct != null ? pctRaw(p.gmPct) : "—"}</span></td>
+                    <td class="num">${cd(p.dod)}</td>
+                    <td class="num">${cd(p.wow)}</td>
+                    <td class="num">${cd(p.mom)}</td>
+                    <td class="num">${pct(p.share)}</td>
+                  </tr>`;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
         </div>
       `;
     }
@@ -4222,7 +5141,7 @@
         $("#sideAnomBadge").style.display = p0n > 0 ? "inline-flex" : "none"; $("#sideAnomBadge").textContent = `P0 ${p0n}`;
         $("#sideNewBadge").style.display = newn > 0 ? "inline-flex" : "none"; $("#sideNewBadge").textContent = `${newn}`;
       }
-      const isRt = S.tab === "realtime" || S.tab === "orders";
+      const isRt = S.tab === "realtime" || S.tab === "orders" || S.tab === "variance";
       $("#filterBar").classList.toggle("is-hidden", isRt);
       $("#filterBar").classList.toggle("mobile-open", !isRt && S.mobileFilterOpen);
       $("#btnMobileFilter").style.visibility = isRt ? "hidden" : "visible";
@@ -4244,7 +5163,7 @@
     function render() {
       syncChrome();
       if (!RAW || !RAW.dates || !RAW.dates.length) { $("#appMain").innerHTML = `<div class="card" style="padding:40px;text-align:center;">数据未载入</div>`; return; }
-      const views = { brand: renderBrand, region: renderRegion, stores: renderStores, store: renderSingleStore, ports: renderPorts, orders: renderOrders, realtime: renderRealtime, deep: renderDeep, anomalies: renderAnomalies, newstores: renderNewStores, tools: renderTools };
+      const views = { brand: renderBrand, variance: renderVariance, region: renderRegion, stores: renderStores, store: renderSingleStore, ports: renderPorts, orders: renderOrders, realtime: renderRealtime, deep: renderDeep, anomalies: renderAnomalies, newstores: renderNewStores, tools: renderTools };
       $("#appMain").innerHTML = (views[S.tab] || renderBrand)();
       bindViewEvents();
     }
@@ -4258,6 +5177,25 @@
       $$("[data-clear-owner]", m).forEach((el) => el.addEventListener("click", () => { S.owner = "all"; render(); }));
       $$("[data-open-store]", m).forEach((el) => el.addEventListener("click", () => openStore(Number(el.dataset.openStore))));
       $$("[data-open-orders-store]", m).forEach((el) => el.addEventListener("click", () => openOrdersByCanon(el.dataset.openOrdersStore)));
+      // 日度涨跌归因事件
+      const varRetry = $("#btnVarRetry", m); if (varRetry) varRetry.addEventListener("click", () => { PV_CACHE.err = ""; PV_CACHE.data = null; ensureDailyPorts(); render(); });
+      const varDt = $("#varDateInput", m); if (varDt) varDt.addEventListener("change", (e) => { if (e.target.value && PV_CACHE.byDate[e.target.value]) { S.varDate = e.target.value; render(); } });
+      const varPrev = $("#btnVarPrev", m); if (varPrev) varPrev.addEventListener("click", () => { const i = PV_CACHE.dateIdx[S.varDate]; if (i > 0) { S.varDate = PV_CACHE.dates[i - 1]; render(); } });
+      const varNext = $("#btnVarNext", m); if (varNext) varNext.addEventListener("click", () => { const i = PV_CACHE.dateIdx[S.varDate]; if (i >= 0 && i < PV_CACHE.dates.length - 1) { S.varDate = PV_CACHE.dates[i + 1]; render(); } });
+      $$("[data-var-base]", m).forEach((b) => b.addEventListener("click", () => { S.varBase = b.dataset.varBase; render(); }));
+      $$("[data-var-metric]", m).forEach((b) => b.addEventListener("click", () => { S.varMetric = b.dataset.varMetric; render(); }));
+      $$("[data-var-wf]", m).forEach((b) => b.addEventListener("click", () => { S.varWfMode = b.dataset.varWf; render(); }));
+      $$("[data-var-regmode]", m).forEach((b) => b.addEventListener("click", () => { S.varRegMode = b.dataset.varRegmode; S.varRegPick = ""; render(); }));
+      $$("[data-var-reg]", m).forEach((el) => el.addEventListener("click", () => { const k = el.dataset.varReg; S.varRegPick = S.varRegPick === k ? "" : k; render(); }));
+      const varRegClr = $("#btnVarRegClear", m); if (varRegClr) varRegClr.addEventListener("click", () => { S.varRegPick = ""; render(); });
+      $$("[data-var-sf]", m).forEach((b) => b.addEventListener("click", () => { S.varStoreFilter = b.dataset.varSf; render(); }));
+      const varSort = $("#varStoreSort", m); if (varSort) varSort.addEventListener("change", (e) => { S.varStoreSort = e.target.value; render(); });
+      const varSrch = $("#varStoreSearch", m); if (varSrch) varSrch.addEventListener("input", (e) => { S.varStoreSearch = e.target.value; render(); const el = $("#varStoreSearch"); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } });
+      $$("[data-var-store]", m).forEach((el) => el.addEventListener("click", () => {
+        S.varSelectedStore = el.dataset.varStore; render();
+        const pp = $("#varPortPanel"); if (pp && pp.scrollIntoView) pp.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }));
+      const varBrand = $("#btnVarScopeBrand", m); if (varBrand) varBrand.addEventListener("click", () => { S.varSelectedStore = ""; render(); });
       $$("[data-ord-plat]", m).forEach((b) => b.addEventListener("click", () => {
         S.ordPlat = b.dataset.ordPlat; S.ordView = "sum"; S.ordSi = -1; S.ordCh = -1; S.ordFrom = ""; S.ordTo = ""; S.ordMargin = "all"; S.ordSku = ""; S.ordPage = 0; S.ordOpenIdx = -1; render();
       }));

@@ -123,10 +123,14 @@ function main() {
   const argv = process.argv.slice(2);
   let distDir = WD_DIST;
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--dist-dir" && i + 1 < argv.length) {
+    if ((argv[i] === "--dist-dir" || argv[i] === "--dist") && i + 1 < argv.length) {
       distDir = path.resolve(ONLINE_DIR, argv[i + 1]);
       i++;
     }
+  }
+  if (!fs.existsSync(distDir)) {
+    const fallback = path.join(ONLINE_DIR, "raw_cache");
+    if (fs.existsSync(fallback)) distDir = fallback;
   }
   console.log(`[SHARDS] 订单数据源目录: ${distDir}`);
   fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -151,6 +155,17 @@ function main() {
     chunk_size: CHUNK_SIZE,
     plats: {},
   };
+
+  // Canonical 8-port ordering for daily_ports.json
+  const CANON_PORTS = [
+    [0, "主站"], [0, "拼好饭"], [0, "神抢手"],
+    [1, "主站"], [1, "超抢手"], [1, "爆品团"],
+    [2, "主站"], [2, "包销"],
+  ];
+  const portIdxMap = new Map(CANON_PORTS.map(([pi, nm], i) => [`${pi}|${nm}`, i]));
+  const portList = CANON_PORTS.map(([pi, nm]) => [pi, nm]);
+  const dpAgg = new Map(); // "dt|sname|portI" -> [ord, rev, gross]
+  let dpSrcOrders = 0, dpSrcRev = 0, dpSrcGross = 0;
 
   let totalFiles = 0;
   let totalOrdersAll = 0;
@@ -199,12 +214,44 @@ function main() {
     }
     const scRev = sc.reduce((a, x) => a + (Number(x[3]) || 0), 0);
 
-    // Distribute order arrays into chunks
+    // Distribute order arrays into chunks & accumulate daily_ports cube
+    const pIdx = PLAT_DEFS.indexOf(pd);
+    const baseMs = Date.parse(`${meta.from}T00:00:00Z`);
+    const dayStrCache = new Map();
+    const dtOf = (offset) => {
+      if (!dayStrCache.has(offset)) {
+        dayStrCache.set(offset, new Date(baseMs + Number(offset) * 86400000).toISOString().slice(0, 10));
+      }
+      return dayStrCache.get(offset);
+    };
+
     for (const [k, rows] of Object.entries(oMap)) {
-      const si = Number(k.split("-")[0]);
+      const [siS, chS] = k.split("-");
+      const si = Number(siS);
+      const chI = Number(chS);
       if (!Number.isInteger(si) || si < 0 || si >= rawStores.length) continue;
       const ci = Math.floor(si / CHUNK_SIZE);
       chunks[ci][k] = rows;
+
+      const sname = storesMeta[si].canon || storesMeta[si].name;
+      const chName = ch[chI] || "其他";
+      const pk = `${pIdx}|${chName}`;
+      if (!portIdxMap.has(pk)) {
+        portIdxMap.set(pk, portList.length);
+        portList.push([pIdx, chName]);
+      }
+      const portI = portIdxMap.get(pk);
+      for (const r of rows) {
+        const dt = dtOf(r[0]);
+        const rev = Number(r[1]) || 0;
+        const cogs = Number(r[3]) || 0;
+        const gross = rev - cogs;
+        const aKey = `${dt}|${sname}|${portI}`;
+        let a = dpAgg.get(aKey);
+        if (!a) { a = [0, 0, 0]; dpAgg.set(aKey, a); }
+        a[0] += 1; a[1] += rev; a[2] += gross;
+        dpSrcOrders += 1; dpSrcRev += rev; dpSrcGross += gross;
+      }
     }
 
     // Write chunks & reconcile strictly from written files
@@ -271,6 +318,42 @@ function main() {
   fs.writeFileSync(manifestPath, mStr, "utf8");
   totalFiles++;
   console.log(`[DONE] 写入 ${totalFiles} 个文件至 ${OUT_DIR} | manifest=${(Buffer.byteLength(mStr, "utf8") / 1024).toFixed(1)} KB | 合计 ${totalOrdersAll} 单`);
+
+  // Write compact daily x store x platform x port cube for 日度涨跌归因
+  const dpDatesSet = new Set(), dpStoresSet = new Set();
+  for (const k of dpAgg.keys()) {
+    const [dt, sn] = k.split("|");
+    dpDatesSet.add(dt); dpStoresSet.add(sn);
+  }
+  const dpDates = [...dpDatesSet].sort();
+  const dpStores = [...dpStoresSet].sort((a, b) => a.localeCompare(b, "zh-CN"));
+  const dpDIdx = new Map(dpDates.map((d, i) => [d, i]));
+  const dpSIdx = new Map(dpStores.map((s, i) => [s, i]));
+  const dpRows = [];
+  let dpOrd = 0, dpRev = 0, dpGross = 0;
+  for (const [k, v] of dpAgg.entries()) {
+    const [dt, sn, piS] = k.split("|");
+    const rv = Math.round(v[1] * 100) / 100;
+    const gr = Math.round(v[2] * 100) / 100;
+    dpRows.push([dpDIdx.get(dt), dpSIdx.get(sn), Number(piS), v[0], rv, gr]);
+    dpOrd += v[0]; dpRev += rv; dpGross += gr;
+  }
+  if (dpOrd !== dpSrcOrders || Math.abs(dpRev - dpSrcRev) >= 0.5 || Math.abs(dpGross - dpSrcGross) >= 0.5) {
+    throw new Error(`[daily_ports] Reconciliation mismatch: ord=${dpOrd}/${dpSrcOrders} rev=${dpRev.toFixed(2)}/${dpSrcRev.toFixed(2)}`);
+  }
+  const dpObj = {
+    schema: "xdb-daily-ports-v1",
+    built_at: manifest.built_at,
+    plats: PLAT_DEFS.map((p) => p.name),
+    dates: dpDates,
+    stores: dpStores,
+    ports: portList,
+    rows: dpRows,
+  };
+  const dpPath = path.join(ONLINE_DIR, "data", "daily_ports.json");
+  const dpStr = JSON.stringify(dpObj);
+  fs.writeFileSync(dpPath, dpStr, "utf8");
+  console.log(`[DONE] 写入 ${dpPath} (${(Buffer.byteLength(dpStr, "utf8") / 1024).toFixed(1)} KB) | ${dpDates[0]}~${dpDates[dpDates.length - 1]} (${dpDates.length}天, ${dpStores.length}店, ${portList.length}端口, ${dpRows.length}行)`);
 }
 
 main();

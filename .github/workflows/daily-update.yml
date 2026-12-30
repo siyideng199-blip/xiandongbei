@@ -2,8 +2,8 @@ name: Daily Sync Xiandongbei Dashboard
 
 on:
   schedule:
-    # 北京时间每天 11:00 自动执行（UTC 03:00）
-    - cron: "0 3 * * *"
+    # 北京时间每天 10:00 自动执行（UTC 02:00）
+    - cron: "0 2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -19,9 +19,13 @@ jobs:
           node-version: "22"
       - name: Sync latest data from WorkBuddy
         run: node xiandongbei-online/scripts/sync_data.js --from-url --out-html index.html
+      - name: Rebuild L7 order shards & daily port cube
+        run: node xiandongbei-online/auto/etl/build_orders_shards.mjs --dist-dir xiandongbei-online/raw_cache
+      - name: Rebuild deep analytics (V7.0)
+        run: node xiandongbei-online/auto/etl/build_deep_analytics.mjs
       - name: Commit & Push
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add xiandongbei-online/data/latest.json xiandongbei-online/index.html
+          git add xiandongbei-online/data/latest.json xiandongbei-online/data/daily_ports.json xiandongbei-online/data/orders xiandongbei-online/index.html
           git diff --cached --quiet || (git commit -m "chore: daily sync $(date -u +%Y-%m-%d)" && git push)

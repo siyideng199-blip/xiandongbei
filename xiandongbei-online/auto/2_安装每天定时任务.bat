@@ -3,7 +3,7 @@ chcp 65001 >nul
 cd /d "%~dp0"
 
 set "TASK_NAME=XiandongbeiOption3Daily"
-set "RUN_TIME=09:30"
+set "RUN_TIME=10:00"
 set "CMD=cmd /c \"cd /d \"%~dp0\" && node run_daily.mjs >> daily_task.log 2>&1\""
 
 echo 正在注册 Windows 每天定时任务（默认 %RUN_TIME% 执行方案 3 全自动同步）...
