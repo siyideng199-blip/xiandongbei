@@ -44,6 +44,12 @@ const MANUAL_ALIAS = new Map([
   ["常州武进", "常州武进东方路"],
   ["巴城景丰路", "昆山巴城"],
   ["江宁", "南京江宁"],
+  ["震美路", "无锡滨湖"],
+  ["滨湖", "无锡滨湖"],
+  ["长兴路", "馆 静安"],
+  ["静安", "馆 静安"],
+  ["红油馄饨·烧粉·贵阳花溪", "贵阳花溪"],
+  ["安徽芜湖", "-安徽芜湖"],
 ]);
 
 function normCore(s) {
@@ -114,6 +120,15 @@ function builtAtNow() {
 }
 
 function main() {
+  const argv = process.argv.slice(2);
+  let distDir = WD_DIST;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--dist-dir" && i + 1 < argv.length) {
+      distDir = path.resolve(ONLINE_DIR, argv[i + 1]);
+      i++;
+    }
+  }
+  console.log(`[SHARDS] 订单数据源目录: ${distDir}`);
   fs.mkdirSync(OUT_DIR, { recursive: true });
   // Remove stale shard files
   for (const fn of fs.readdirSync(OUT_DIR)) {
@@ -141,7 +156,7 @@ function main() {
   let totalOrdersAll = 0;
 
   for (const pd of PLAT_DEFS) {
-    const srcPath = path.join(WD_DIST, pd.file);
+    const srcPath = path.join(distDir, pd.file);
     if (!fs.existsSync(srcPath)) {
       throw new Error(`Missing source file: ${srcPath}`);
     }

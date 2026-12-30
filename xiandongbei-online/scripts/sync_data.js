@@ -43,6 +43,12 @@ const RAW_FILES = [
   "targets.js",
 ];
 
+const ORDER_FILES = [
+  "meituan_orders.js",
+  "taobao_orders.js",
+  "jd_orders.js",
+];
+
 // data.js 40 列偏移
 const C = {
   gmv: 3, net: 4, comm: 5, sub: 6, orders: 7, refund: 8,
@@ -113,7 +119,7 @@ function findLocalDistDir(baseDir) {
   throw new Error(`未在 ${baseDir} 找到 data.js`);
 }
 
-function fetchFromUrl() {
+function fetchFromUrl(includeOrders = true) {
   fs.mkdirSync(RAW_DIR, { recursive: true });
   const cookieFile = path.join(RAW_DIR, ".cookies.txt");
   console.log(`[SYNC-V4] 正在拉取线上资源: ${BASE_URL}`);
@@ -139,9 +145,10 @@ function fetchFromUrl() {
   const indexPath = path.join(RAW_DIR, "index.html");
   let activeResolveArgs = null;
   let lastErr = null;
+  const curlBin = process.platform === "win32" ? "curl.exe" : "curl";
   for (const cand of candidates) {
     try {
-      execFileSync("curl", [
+      execFileSync(curlBin, [
         "-fsS", "-m", "15", ...cand.args, "-c", cookieFile, "-o", indexPath, indexUrl,
       ]);
       activeResolveArgs = cand.args;
@@ -159,7 +166,7 @@ function fetchFromUrl() {
   const ver = m ? m[1] : String(Date.now());
   for (const f of RAW_FILES) {
     try {
-      execFileSync("curl", [
+      execFileSync(curlBin, [
         "-fsS", "-m", "60", "--retry", "2", "--retry-delay", "2",
         ...activeResolveArgs, "-b", cookieFile, "-o", path.join(RAW_DIR, f),
         `${BASE_URL}/${f}?v=${ver}`,
@@ -169,8 +176,21 @@ function fetchFromUrl() {
       console.warn(`[SYNC-V4] 可选模块 ${f} 拉取失败，已跳过:`, e.message);
     }
   }
-  console.log(`[SYNC-V4] 拉取完成 v=${ver}`);
-  return { dir: RAW_DIR, ver, sourceLabel: "WorkBuddy 云端自动同步" };
+  if (includeOrders) {
+    for (const f of ORDER_FILES) {
+      try {
+        execFileSync(curlBin, [
+          "-fsS", "-m", "120", "--retry", "2", "--retry-delay", "2",
+          ...activeResolveArgs, "-b", cookieFile, "-o", path.join(RAW_DIR, f),
+          `${BASE_URL}/${f}?v=${ver}`,
+        ]);
+      } catch (e) {
+        console.warn(`[SYNC-V4] 订单模块 ${f} 拉取失败，已跳过:`, e.message);
+      }
+    }
+  }
+  console.log(`[SYNC-V4] 拉取完成 v=${ver}${includeOrders ? "（含订单级 JS）" : ""}`);
+  return { dir: RAW_DIR, ver, sourceLabel: "WorkBuddy 线上主站同步" };
 }
 
 function loadRawDir(dir, ver, sourceLabel) {
@@ -684,8 +704,98 @@ function buildCompact(ctx, ver, sourceLabel) {
 
   // 8 个细分子渠道补贴汇总（来自 subsidy.js）
   const SB = ctx.__SUBSIDY__;
-  const STORE_ALIAS = { "常州邹区": "鲜东北饺子馆(常州邹区店)", "静安": "馆 静安" };
+  const STORE_ALIAS = {
+    "鲜东北饺子馆(常州邹区店)": "常州邹区",
+    "鲜东北饺子馆（常州邹区店）": "常州邹区",
+    "静安": "馆 静安",
+    "长兴路": "馆 静安",
+    "震美路": "无锡滨湖",
+    "红油馄饨·烧粉·贵阳花溪": "贵阳花溪",
+    "安徽芜湖": "-安徽芜湖",
+    "平江万达": "苏州平江万达",
+  };
   const canonStore = (nm) => STORE_ALIAS[nm] || nm;
+  const workbuddyIssues = [];
+
+  // 按三平台订单级 cross_channel.js 汇总各店真实实收/单量，用于校准 promo.stores 截断分母并体检 WorkBuddy 缺漏
+  if (CC && CC.chs && Array.isArray(CC.stores) && Array.isArray(CC.cube) && CC.meta && Array.isArray(CC.meta.days) && CC.meta.days.length) {
+    const ccStoreMap = new Map();
+    for (const r of CC.cube) {
+      const si = r[1], ci = r[2], ord = +r[3] || 0, rev = +r[4] || 0;
+      const chObj = CC.chs[ci];
+      const rawSt = CC.stores[si];
+      if (!chObj || !rawSt) continue;
+      const stName = canonStore(rawSt);
+      let b = ccStoreMap.get(stName);
+      if (!b) { b = { rev: 0, ord: 0, byPlat: { "美团外卖": 0, "淘宝闪购": 0, "京东外卖": 0 } }; ccStoreMap.set(stName, b); }
+      b.rev += rev;
+      b.ord += ord;
+      if (chObj.plat in b.byPlat) b.byPlat[chObj.plat] += ord;
+    }
+
+    // 1) 校准 WorkBuddy daily.csv 历史缺日导致推广占比虚高的门店（如常州邹区）
+    if (promo && Array.isArray(promo.stores)) {
+      for (const x of promo.stores) {
+        const cc = ccStoreMap.get(canonStore(x.name));
+        if (cc && cc.rev > 0 && x.net > 0 && cc.rev > x.net * 1.5 && cc.ord > x.ord * 1.5) {
+          const netRaw = r2(x.net);
+          const ordRaw = Math.round(x.ord);
+          const ratioRaw = r4(x.spend / x.net);
+          const ccRev = r2(cc.rev);
+          const ccOrd = Math.round(cc.ord);
+          const ratioCal = r4(x.spend / cc.rev);
+          x.net_raw = netRaw;
+          x.ord_raw = ordRaw;
+          x.ratio_raw = ratioRaw;
+          x.net = ccRev;
+          x.ord = ccOrd;
+          x.ratio = ratioCal;
+          x.calibrated = true;
+          x.caliber_note = `WorkBuddy daily.csv 实收截断（¥${netRaw}/${ordRaw}单），已按三平台订单真实实收（¥${ccRev}/${ccOrd}单）校准推广占比（${r2(ratioRaw * 100)}% → ${r2(ratioCal * 100)}%）`;
+          workbuddyIssues.push({
+            severity: "high",
+            store: x.name,
+            type: "daily_history_truncated",
+            title: `${x.name} 推广占比虚高（WorkBuddy daily.csv 缺历史日明细）`,
+            detail: `WorkBuddy 仅统计 ${ordRaw} 单 / ¥${netRaw}，导致推广占比被错算为 ${r2(ratioRaw * 100)}%；按三平台订单真实实收 ¥${ccRev}（${ccOrd} 单）校准后真实推广占比为 ${r2(ratioCal * 100)}%。`,
+            fix_action: `在 WorkBuddy 端从历史门店导出补录 ${x.name} 缺失日期进 daily.csv，并重跑 update.py / update_profit.py / build_promo_share.py`,
+          });
+        }
+      }
+    }
+
+    // 2) 检查同窗口内 daily.csv 某平台 0 单但订单级表 >= 200 单的门店（疑似 stores.csv 缺平台 ID）
+    const ccMinD = CC.meta.days[0];
+    const ccMaxD = CC.meta.days[CC.meta.days.length - 1];
+    const dailyPlatOrd = new Map();
+    for (const r of rows) {
+      const dt = DATES[r[0]];
+      if (dt < ccMinD || dt > ccMaxD) continue;
+      const st = STORES[r[1]];
+      if (!st) continue;
+      const pn = PLATS[r[2]];
+      const key = `${st.name}||${pn}`;
+      dailyPlatOrd.set(key, (dailyPlatOrd.get(key) || 0) + (r[6] || 0));
+    }
+    const canonSet = new Set(STORES.map((s) => s.name));
+    for (const [stName, b] of ccStoreMap.entries()) {
+      if (!canonSet.has(stName)) continue;
+      for (const pn of ["美团外卖", "淘宝闪购", "京东外卖"]) {
+        const ccOrd = Math.round(b.byPlat[pn] || 0);
+        const dOrd = dailyPlatOrd.get(`${stName}||${pn}`) || 0;
+        if (dOrd === 0 && ccOrd >= 200) {
+          workbuddyIssues.push({
+            severity: "high",
+            store: stName,
+            type: "platform_id_missing",
+            title: `${stName} ${pn}在 daily.csv 中为 0 单（疑似缺平台 ID）`,
+            detail: `${ccMinD}~${ccMaxD} 期间 WorkBuddy 日度底表 ${stName}「${pn}」为 0 单，但订单级账单实际有 ${ccOrd} 单。`,
+            fix_action: `核查 WorkBuddy stores.csv 与主表「门店详情」中 ${stName} 的「${pn}」门店 ID 并补录历史日明细`,
+          });
+        }
+      }
+    }
+  }
   const subByStorePort = new Map();
   if (SB && SB.chs && SB.cube) {
     const aggCh = SB.chs.map((c) => ({ plat: c.plat, ch: c.ch, orders: 0, act: 0, mer: 0, platSub: 0, rev: 0 }));
@@ -875,6 +985,8 @@ function buildCompact(ctx, ver, sourceLabel) {
       rows_count: rows.length,
       spike_days: spikeDays,
       source_label: sourceLabel,
+      dashboard_role: "深度经营分析台",
+      realtime_board_url: `${BASE_URL}/?sharecode=${SHARECODE}`,
     },
     dates: DATES,
     stores: STORES,
@@ -902,6 +1014,7 @@ function buildCompact(ctx, ver, sourceLabel) {
       fixed_suspicious_stores: profit.econ_stores.filter((s) => s.fixedSuspicious).length,
       dec_uncovered_pct: decM ? decM.uncovered_pct : 0,
       spike_days: spikeDays,
+      workbuddy_issues: workbuddyIssues,
     },
   };
 }
@@ -909,6 +1022,8 @@ function buildCompact(ctx, ver, sourceLabel) {
 function main() {
   const args = process.argv.slice(2);
   const fromUrl = args.includes("--from-url");
+  const skipOrders = args.includes("--skip-orders");
+  const allowRollback = args.includes("--allow-rollback");
   const doPush = args.includes("--push");
   const localIdx = args.indexOf("--local");
   const outHtmlIdx = args.indexOf("--out-html");
@@ -916,7 +1031,7 @@ function main() {
 
   let loaded;
   if (fromUrl) {
-    const res = fetchFromUrl();
+    const res = fetchFromUrl(!skipOrders);
     loaded = loadRawDir(res.dir, res.ver, res.sourceLabel);
   } else {
     const baseDir = localIdx >= 0 ? args[localIdx + 1] : DEFAULT_LOCAL_DIR;
@@ -929,6 +1044,32 @@ function main() {
   const payload = buildCompact(loaded.ctx, loaded.ver, loaded.sourceLabel);
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const outJson = path.join(DATA_DIR, "latest.json");
+
+  // 防回退闸门 & 无损保留周维深度审计 raw_audit
+  if (fs.existsSync(outJson)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(outJson, "utf8"));
+      const oldMax = existing.meta && existing.meta.date_max;
+      if (!allowRollback && oldMax && payload.meta.date_max < oldMax) {
+        console.error(`[GUARD] 拒绝回退：源站 date_max=${payload.meta.date_max} 早于本地 ${oldMax}（如需强制覆盖请传 --allow-rollback）`);
+        process.exit(1);
+      }
+      if (existing.raw_audit && !payload.raw_audit) {
+        payload.raw_audit = existing.raw_audit;
+        payload.meta.raw_audit_at = (existing.meta && existing.meta.raw_audit_at) || (existing.raw_audit.meta && existing.raw_audit.meta.built_at) || null;
+        console.log(`[PRESERVE] 已保留现有周维 raw_audit（built_at=${payload.meta.raw_audit_at || "—"}）`);
+      }
+      if (existing.promo && existing.promo.mt_dec_caliber && fromUrl) {
+        console.log(`[INFO] 本地曾有美团推广流水校准（${existing.promo.mt_dec_caliber.period || "12月"}），若本机有新流水请继续运行 auto/etl/calibrate_mt_promo.py`);
+      }
+    } catch (e) {
+      console.warn("[GUARD] 读取现有 latest.json 跳过防回退校验:", e.message);
+    }
+  }
+  const wbCount = (payload.quality && payload.quality.workbuddy_issues) ? payload.quality.workbuddy_issues.length : 0;
+  if (wbCount) {
+    console.log(`[AUDIT] 检出 ${wbCount} 项 WorkBuddy 源数据待改正问题:`, payload.quality.workbuddy_issues.map((i) => i.title).join(" | "));
+  }
   const jsonText = JSON.stringify(payload);
   fs.writeFileSync(outJson, jsonText, "utf8");
   console.log(`[OK-V4] 写入 ${outJson} (${(Buffer.byteLength(jsonText, "utf8") / 1024).toFixed(1)} KB) | ${payload.meta.date_min} ~ ${payload.meta.date_max} (${payload.meta.days}天, ${payload.meta.stores_count}店)${payload.meta.realtime_at ? ` | 实时: ${payload.meta.realtime_at}` : ""}`);
