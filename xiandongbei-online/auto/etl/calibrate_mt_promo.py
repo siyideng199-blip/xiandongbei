@@ -185,9 +185,8 @@ def main():
     print(f"[CAL-MT] 扫描到 {len(files_used)} 份推广费流水文件：{files_used}")
     print(f"[CAL-MT] 覆盖 {len(sorted_days)} 天 ({sorted_days[0]} ~ {sorted_days[-1]}): 合计 ¥{new_total:,.2f} (基准 ¥{old_total:,.2f}, 差额 {new_total - old_total:+,.2f})")
     print(f"[CAL-MT] 核验 12-01~12-13: ¥{s_1_13:,.2f} (预期 ¥39,970.17)")
-    assert len(sorted_days) == 27 and sorted_days[0] == "2026-12-01" and sorted_days[-1] == "2026-12-27", \
-        f"Expected 27 days 2026-12-01~2026-12-27, got {len(sorted_days)} ({sorted_days[0]}~{sorted_days[-1]})"
-    assert abs(new_total - 111065.50) < 0.05, f"Unexpected 27d total: {new_total:.2f}"
+    assert len(sorted_days) == len(valid_dec_dates) and sorted_days[0] == "2026-12-01" and sorted_days[-1] == max(valid_dec_dates), \
+        f"Expected {len(valid_dec_dates)} days 2026-12-01~{max(valid_dec_dates)}, got {len(sorted_days)} ({sorted_days[0]}~{sorted_days[-1]})"
     assert abs(s_1_13 - 39970.17) < 0.05, f"Unexpected 12-01~12-13 total: {s_1_13:.2f}"
 
     # Pre-calibration reconciliation check on profit.months["2026-12"]

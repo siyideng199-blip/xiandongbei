@@ -232,20 +232,60 @@ def build_normalizer(canon_names: List[str], master: Dict[str, Any], map_csv: Pa
     return normalize
 
 
+def norm_date_str(v: Any) -> str:
+    s = clean_str(v)
+    if not s:
+        return ""
+    m = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m:
+        return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    m = re.search(r"(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)", s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    return s[:10]
+
+
+def collect_unique_files(folders: List[Path], pattern: str) -> List[Path]:
+    hits: List[Path] = []
+    for folder in folders:
+        if not folder.exists():
+            continue
+        for p_str in glob.glob(str(folder / pattern)):
+            p = Path(p_str)
+            if p.is_file() and not p.name.startswith("~$"):
+                hits.append(p)
+    # Deduplicate Chrome copy suffixes like " (1)" with identical file size
+    by_key: Dict[Tuple[str, int], Path] = {}
+    for p in sorted(hits, key=lambda x: x.stat().st_mtime):
+        canon_stem = re.sub(r"\s*\(\d+\)$", "", p.stem)
+        # Also strip _已导入 timestamp prefix for dedup
+        canon_stem = re.sub(r"^\d{8}_\d{6}_", "", canon_stem)
+        key = (canon_stem + p.suffix.lower(), p.stat().st_size)
+        if key not in by_key:
+            by_key[key] = p
+    return sorted(by_key.values(), key=lambda x: x.stat().st_mtime)
+
+
 def collect_store_tables(main_dir: Path, dl_dir: Path, normalize):
     sources_used = 0
-    # 1. Meituan 86-col Dec CSVs
-    mt_paths = [
-        dl_dir / "门店_全部门店_20261201_20261221_xiandongbei2026_2026-12-26+15_29_19.csv",
-        main_dir / r"inbox\_已导入\20261224_125213_门店_全部门店_20261222_20261223_xiandongbei2026_2026-12-24+12_29_56.csv",
-        main_dir / r"inbox\_已导入\20261225_103529_门店_全部门店_20261223_20261224_xiandongbei2026_2026-12-25+10_13_41.csv",
-        dl_dir / "门店_全部门店_20261225_20261226_xiandongbei2026_2026-12-27+17_01_53.csv",
-    ]
+    search_dirs = [dl_dir, main_dir / "inbox" / "_已导入", main_dir / "inbox"]
+
+    # 1. Meituan 86-col Dec CSVs (dynamic)
+    mt_paths = collect_unique_files(search_dirs, "*门店_全部门店_202612*.csv")
     mt_dfs = []
     for p in mt_paths:
-        if p.exists():
-            mt_dfs.append(read_csv_df(p))
-            sources_used += 1
+        try:
+            df = read_csv_df(p)
+            if "日期" in df.columns and "门店id" in df.columns:
+                df["日期"] = df["日期"].map(norm_date_str)
+                df = df[df["日期"].str.startswith("2026-12")]
+                if len(df) > 0:
+                    mt_dfs.append(df)
+                    sources_used += 1
+        except Exception:
+            continue
+    if not mt_dfs:
+        raise RuntimeError("未找到任何 2026-12 美团门店日明细 CSV")
     mt = pd.concat(mt_dfs, ignore_index=True).drop_duplicates(subset=["日期", "门店id"], keep="last")
     mt_num_cols = [
         "商品原价", "包装费", "优惠前总额", "顾客实付", "有效订单", "活动补贴",
@@ -261,18 +301,22 @@ def collect_store_tables(main_dir: Path, dl_dir: Path, normalize):
     mt = pd.concat([mt[["日期", "门店名称", "门店id"]], pd.DataFrame(mt_num)], axis=1)
     mt["std_name"], mt["in_canon"] = zip(*mt["门店名称"].map(normalize))
 
-    # 2. Taobao 124-col Dec XLSXs
-    tb_paths = [
-        dl_dir / "门店下载_20261201至20261221_全部门店_5367921476_20261226153044575.xlsx",
-        main_dir / r"inbox\_已导入\20261224_125213_门店下载_20261222至20261223_全部门店_5367921476_20261224123338007 (1).xlsx",
-        main_dir / r"inbox\_已导入\20261225_103529_门店下载_20261223至20261224_全部门店_5367921476_20261225102006426.xlsx",
-        dl_dir / "门店下载_20261225至20261226_全部门店_5367921476_20261227170147226.xlsx",
-    ]
+    # 2. Taobao 124-col Dec XLSXs (dynamic)
+    tb_paths = collect_unique_files(search_dirs, "*门店下载_202612*.xlsx")
     tb_dfs = []
     for p in tb_paths:
-        if p.exists():
-            tb_dfs.append(pd.read_excel(p, sheet_name="data"))
-            sources_used += 1
+        try:
+            df = pd.read_excel(p, sheet_name="data")
+            if "日期" in df.columns and "门店编号" in df.columns:
+                df["日期"] = df["日期"].map(norm_date_str)
+                df = df[df["日期"].str.startswith("2026-12")]
+                if len(df) > 0:
+                    tb_dfs.append(df)
+                    sources_used += 1
+        except Exception:
+            continue
+    if not tb_dfs:
+        raise RuntimeError("未找到任何 2026-12 淘宝门店日明细 XLSX")
     tb = pd.concat(tb_dfs, ignore_index=True).drop_duplicates(subset=["日期", "门店编号"], keep="last")
     tb_num_cols = [
         "有效订单", "无效订单", "商户原因无效订单数", "收入", "营业额", "商品销售额", "打包费",
@@ -285,18 +329,22 @@ def collect_store_tables(main_dir: Path, dl_dir: Path, normalize):
     tb = pd.concat([tb[["日期", "门店名称", "门店编号"]], pd.DataFrame(tb_num)], axis=1)
     tb["std_name"], tb["in_canon"] = zip(*tb["门店名称"].map(normalize))
 
-    # 3. JD 29-col Dec XLSXs
-    jd_paths = [
-        dl_dir / "门店_20261201_20261221_鲜东北_2026-12-26 15_31_08.xlsx",
-        main_dir / r"inbox\_已导入\20261224_125213_门店_20261222_20261223_鲜东北_2026-12-24 12_31_41.xlsx",
-        main_dir / r"inbox\_已导入\20261225_103529_门店_20261223_20261224_鲜东北_2026-12-25 10_17_55.xlsx",
-        dl_dir / "门店_20261225_20261226_鲜东北_2026-12-27 17_01_46.xlsx",
-    ]
+    # 3. JD 29-col Dec XLSXs (dynamic)
+    jd_paths = collect_unique_files(search_dirs, "*门店_202612*_鲜东北_*.xlsx")
     jd_dfs = []
     for p in jd_paths:
-        if p.exists():
-            jd_dfs.append(pd.read_excel(p, sheet_name=0))
-            sources_used += 1
+        try:
+            df = pd.read_excel(p, sheet_name=0)
+            if "日期" in df.columns and "门店id" in df.columns:
+                df["日期"] = df["日期"].map(norm_date_str)
+                df = df[df["日期"].str.startswith("2026-12")]
+                if len(df) > 0:
+                    jd_dfs.append(df)
+                    sources_used += 1
+        except Exception:
+            continue
+    if not jd_dfs:
+        raise RuntimeError("未找到任何 2026-12 京东门店日明细 XLSX")
     jd = pd.concat(jd_dfs, ignore_index=True).drop_duplicates(subset=["日期", "门店id"], keep="last")
     jd_num_cols = [
         "收入", "营业额", "支出", "活动补贴", "顾客实付", "有效订单",
@@ -307,7 +355,11 @@ def collect_store_tables(main_dir: Path, dl_dir: Path, normalize):
     jd = pd.concat([jd[["日期", "门店名称", "门店id"]], pd.DataFrame(jd_num)], axis=1)
     jd["std_name"], jd["in_canon"] = zip(*jd["门店名称"].map(normalize))
 
-    return mt, tb, jd, sources_used
+    all_dec_dates = sorted(set(mt["日期"].dropna()) | set(tb["日期"].dropna()) | set(jd["日期"].dropna()))
+    max_dec_date = all_dec_dates[-1] if all_dec_dates else "2026-12-26"
+    dec_days = len(all_dec_dates) if all_dec_dates else 26
+
+    return mt, tb, jd, sources_used, max_dec_date, dec_days
 
 
 def build_commission_waterfall(mt: pd.DataFrame, tb: pd.DataFrame, jd: pd.DataFrame) -> List[Dict[str, Any]]:
@@ -398,15 +450,30 @@ def build_commission_waterfall(mt: pd.DataFrame, tb: pd.DataFrame, jd: pd.DataFr
     return [mt_row, tb_row, jd_row]
 
 
-def build_hidden_fees(main_dir: Path, dl_dir: Path, normalize, stores_count: int) -> Tuple[Dict[str, Any], Dict[str, float], int]:
+def build_hidden_fees(main_dir: Path, dl_dir: Path, normalize, stores_count: int, dec_days: int = 26) -> Tuple[Dict[str, Any], Dict[str, float], int]:
     sources_used = 0
     agency_by_store: Dict[str, float] = defaultdict(float)
 
-    # 1. Meituan Settlement Summary
+    # 1. Meituan Settlement Summary (dynamic latest with 汇总信息 sheet)
     mt_items: Dict[str, Tuple[int, float]] = {}
-    mt_period = "2026-12-01 ~ 2026-12-27"
-    mt_settle_path = dl_dir / "全部门店2026-12-01~2026-12-27订单.xlsx"
-    if mt_settle_path.exists():
+    mt_period = "2026-12-01 ~ 2026-12-26"
+    mt_cands = [Path(p) for p in glob.glob(str(dl_dir / "全部门店2026-12-01~2026-12-*订单*.xlsx")) if not os.path.basename(p).startswith("~$")]
+    def _mt_settle_key(fp: Path):
+        m = re.search(r"~(\d{4}-\d{2}-\d{2})", fp.name)
+        return (m.group(1) if m else "0000-00-00", fp.stat().st_mtime)
+    mt_cands.sort(key=_mt_settle_key, reverse=True)
+    mt_settle_path = None
+    for cand in mt_cands:
+        try:
+            wb_chk = openpyxl.load_workbook(cand, read_only=True, data_only=True)
+            has_sum = "汇总信息" in wb_chk.sheetnames
+            wb_chk.close()
+            if has_sum:
+                mt_settle_path = cand
+                break
+        except Exception:
+            continue
+    if mt_settle_path and mt_settle_path.exists():
         sources_used += 1
         wb = openpyxl.load_workbook(mt_settle_path, read_only=True, data_only=True)
         if "汇总信息" in wb.sheetnames:
@@ -463,12 +530,17 @@ def build_hidden_fees(main_dir: Path, dl_dir: Path, normalize, stores_count: int
         {"name": "补送/商责取消/赔付", "cnt": mt_items.get("补送配送费", (0, 0))[0] + mt_items.get("商责取消配送服务费", (0, 0))[0] + mt_items.get("赔付扣款", (0, 0))[0], "amt": r2(mt_net_cost("补送配送费") + mt_net_cost("商责取消配送服务费") + mt_net_cost("赔付扣款"))},
     ]
 
-    # 2. Taobao Bill
+    # 2. Taobao Bill (dynamic latest Dec bill)
     tb_summary: Dict[str, Tuple[int, float]] = {}
     tb_period = "2026-12-01 ~ 2026-12-26"
     agency_alert = None
-    tb_bill_path = dl_dir / "1798362296051-鲜东北20262026.12.01-2026.12.26账单.xlsx"
-    if tb_bill_path.exists():
+    tb_cands = [Path(p) for p in glob.glob(str(dl_dir / "*-鲜东北20262026.12.01-2026.12.*账单*.xlsx")) if not os.path.basename(p).startswith("~$")]
+    def _tb_bill_key(fp: Path):
+        m = re.search(r"-(2026\.12\.\d{2})账单", fp.name)
+        return (m.group(1) if m else "0000.00.00", fp.stat().st_mtime)
+    tb_cands.sort(key=_tb_bill_key, reverse=True)
+    tb_bill_path = tb_cands[0] if tb_cands else None
+    if tb_bill_path and tb_bill_path.exists():
         sources_used += 1
         wb = openpyxl.load_workbook(tb_bill_path, read_only=True, data_only=True)
         if "汇总信息" in wb.sheetnames:
@@ -556,7 +628,7 @@ def build_hidden_fees(main_dir: Path, dl_dir: Path, normalize, stores_count: int
     promo_total = mt_promo + tb_promo
     pen_total = mt_pen + tb_pen
     grand = ins_total + promo_total + pen_total
-    monthly_est = grand / 26.0 * 30.0
+    monthly_est = grand / float(max(1, dec_days)) * 30.0
     active_n = max(1, stores_count - 4)  # approx active stores (~48)
 
     result = {
@@ -592,12 +664,37 @@ def build_promo_deep(main_dir: Path, dl_dir: Path, jd_df: pd.DataFrame, normaliz
     sources_used = 0
     jzt_months = []
     jzt_store_map: Dict[str, Dict[str, Any]] = {}
+    jzt_dec_period = "12/01~12/26"
+
+    def _latest_jzt(pat: str) -> Optional[Path]:
+        cands = []
+        for folder in (main_dir / "data" / "京东推广分日", dl_dir):
+            if folder.exists():
+                for p_s in glob.glob(str(folder / pat)):
+                    p = Path(p_s)
+                    if p.is_file() and not p.name.startswith("~$"):
+                        cands.append(p)
+        if not cands:
+            return None
+        def _k(fp: Path):
+            ms = re.findall(r"(\d{8})", fp.name)
+            return (ms[-1] if ms else "00000000", fp.stat().st_mtime)
+        cands.sort(key=_k, reverse=True)
+        return cands[0]
+
+    jzt_nov_fp = _latest_jzt("鲜东北_门店报表_按门店查看_20261101_202611*.csv")
+    jzt_dec_fp = _latest_jzt("鲜东北_门店报表_按门店查看_20261201_202612*.csv")
+    if jzt_dec_fp:
+        ms = re.findall(r"(\d{8})", jzt_dec_fp.name)
+        if len(ms) >= 2:
+            a, b = ms[-2], ms[-1]
+            jzt_dec_period = f"{a[4:6]}/{a[6:8]}~{b[4:6]}/{b[6:8]}"
 
     for month, fp in [
-        ("2026-11", dl_dir / "鲜东北_门店报表_按门店查看_20261101_20261130.csv"),
-        ("2026-12", main_dir / r"data\京东推广分日\鲜东北_门店报表_按门店查看_20261201_20261226.csv"),
+        ("2026-11", jzt_nov_fp),
+        ("2026-12", jzt_dec_fp),
     ]:
-        if not fp.exists():
+        if not fp or not fp.exists():
             continue
         sources_used += 1
         df = read_csv_df(fp)
@@ -655,7 +752,8 @@ def build_promo_deep(main_dir: Path, dl_dir: Path, jd_df: pd.DataFrame, normaliz
         latest_df = df.groupby("分店ID").tail(1)[["分店ID", "std_name", "日期", "余额（元）"]]
         spend_df = df.groupby("分店ID").agg(dec_spend=("推广消费（元）", "sum"), active_days=("日期", "nunique")).reset_index()
         m = latest_df.merge(spend_df, on="分店ID")
-        m["daily_spend"] = m["dec_spend"] / 26.0
+        tb_dec_days = float(max(1, int(df["日期"].nunique())))
+        m["daily_spend"] = m["dec_spend"] / tb_dec_days
         alerts = []
         zero_cnt = 0
         for _, row in m.iterrows():
@@ -756,7 +854,7 @@ def build_promo_deep(main_dir: Path, dl_dir: Path, jd_df: pd.DataFrame, normaliz
     if jzt_months:
         dec_j = jzt_months[-1]
         ad_tools.append({
-            "plat": "京东外卖", "tool": "京准通-秒送", "period": "12/01~12/26",
+            "plat": "京东外卖", "tool": "京准通-秒送", "period": jzt_dec_period,
             "spend": dec_j["spend"], "imp": dec_j["imp"], "clk": dec_j["clk"],
             "cpm": dec_j["cpm"], "cpc": dec_j["cpc"], "ctr": dec_j["ctr"],
             "ord": None, "gmv": None, "roi": None,
@@ -1048,9 +1146,9 @@ def main():
     canon_names = [s["name"] for s in data["stores"]]
     normalize = build_normalizer(canon_names, master, main_dir / r"data\门店标准名映射.csv")
 
-    mt, tb, jd, src1 = collect_store_tables(main_dir, dl_dir, normalize)
+    mt, tb, jd, src1, max_dec_date, dec_days = collect_store_tables(main_dir, dl_dir, normalize)
     waterfall = build_commission_waterfall(mt, tb, jd)
-    hidden_fees, agency_by_store, src2 = build_hidden_fees(main_dir, dl_dir, normalize, len(canon_names))
+    hidden_fees, agency_by_store, src2 = build_hidden_fees(main_dir, dl_dir, normalize, len(canon_names), dec_days)
     promo_deep, jzt_map, tb_bal_map, src3 = build_promo_deep(main_dir, dl_dir, jd, normalize)
     ops_health = build_ops_health(mt, tb, jd, jzt_map, tb_bal_map, agency_by_store, canon_names)
     cost_gap, src4 = build_cost_gap(main_dir, data)
@@ -1065,8 +1163,8 @@ def main():
     now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     data["raw_audit"] = {
         "meta": {
-            "period": "2026-12-01 ~ 2026-12-26",
-            "days": 26,
+            "period": f"2026-12-01 ~ {max_dec_date}",
+            "days": dec_days,
             "built_at": now_str,
             "sources_count": src1 + src2 + src3 + src4,
         },
