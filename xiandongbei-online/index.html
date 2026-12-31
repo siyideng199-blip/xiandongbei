@@ -588,6 +588,37 @@
     @media (max-width: 639px) {
       .var-ctrl-bar { padding: 10px 11px; }
     }
+
+    /* ==================== 流量转化漏斗 (Funnel) ==================== */
+    .fun-plat-card {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px;
+      padding: 13px 15px; display: flex; flex-direction: column; gap: 9px; min-width: 0;
+      transition: border-color 0.14s ease, opacity 0.14s ease;
+    }
+    .fun-plat-card.dimmed { opacity: 0.62; }
+    .fun-plat-card.is-hl { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    .fun-stage-wrap { display: flex; flex-direction: column; gap: 8px; }
+    .fun-stage-row {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 9px 11px; display: flex; flex-direction: column; gap: 5px;
+    }
+    .fun-stage-bar { height: 10px; border-radius: 99px; background: var(--surface-3); overflow: hidden; }
+    .fun-stage-fill { height: 100%; border-radius: 99px; }
+    .fun-conv-bridge {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 3px 12px; font-size: 12px; color: var(--ink-2);
+    }
+    .fun-diag-tag {
+      display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600;
+      padding: 2px 6px; border-radius: 5px; white-space: nowrap;
+    }
+    .fun-diag-tag.ok { background: var(--ok-soft); color: var(--ok); }
+    .fun-diag-tag.warn { background: var(--warn-soft); color: var(--warn); }
+    .fun-diag-tag.err { background: var(--err-soft); color: var(--err); }
+    .fun-diag-tag.mute { background: var(--mute-soft); color: var(--ink-3); }
+    .fun-row-sel td { background: color-mix(in srgb, var(--accent) 6.5%, var(--surface)) !important; }
+    .fun-row-sel td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+    .fun-spark-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--ink-3); }
   </style>
 </head>
 <body>
@@ -641,6 +672,13 @@
               <span class="side-hide truncate">日度涨跌</span>
             </span>
             <span class="lvl-tag side-hide">对比</span>
+          </button>
+          <button type="button" data-tab="funnel" class="side-btn" title="流量转化漏斗（品牌→区域→门店→三平台）">
+            <span class="side-btn-l">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18l-7 8v6l-4 2v-8L3 4z"/></svg>
+              <span class="side-hide truncate">流量转化</span>
+            </span>
+            <span class="lvl-tag side-hide">漏斗</span>
           </button>
           <button type="button" data-tab="region" class="side-btn" title="区域拆解">
             <span class="side-btn-l">
@@ -959,6 +997,7 @@
     const TAB_META = {
       brand:     { title: "品牌总盘", desc: "L1 · 全局健康灯、目标达成与问题指路" },
       variance:  { title: "日度涨跌归因", desc: "品牌→区域→门店→平台→端口 · 对比昨日 / 上周同日 / 上月同日" },
+      funnel:    { title: "流量转化漏斗", desc: "品牌 → 区域 → 门店 → 三平台 · 曝光、进店、入店率与下单率变化追踪" },
       region:    { title: "区域拆解", desc: "L2 · 按城市与负责人定位拖累区域" },
       stores:    { title: "门店总览", desc: "L3 · 全量门店健康账本与排查入口" },
       store:     { title: "单店穿透", desc: "L4→L5→L6 · 单店整体 → 三平台 → 各端口" },
@@ -1096,6 +1135,14 @@
       varStoreSort: "drop",   // drop | gain | cur | dodPct | wowPct | momPct
       varStoreSearch: "",
       varSelectedStore: "",
+      funTrendMetric: "convV", // exp | vis | convV | convO | convAll
+      funTrendMode: "plat",    // plat | total
+      funRegMode: "city",      // city | owner
+      funRegPick: "",
+      funStoreFilter: "all",   // all | dropEnter | dropOrder | lowConv
+      funStoreSort: "enterDelta", // enterDelta | orderDelta | convV | convO | expDaily | allDelta
+      funStoreSearch: "",
+      funSelectedStoreIdx: null,
       importMode: "merge",
       pendingTable: null,
       importStatus: "",
@@ -3398,6 +3445,842 @@
       `;
     }
 
+    // ==================== 流量转化漏斗（品牌 → 区域 → 门店 → 三平台） ====================
+    function funNewAgg() { return { exp: 0, vis: 0, ord: 0, newc: 0, repc: 0, days: new Set(), stores: new Set() }; }
+    function funAddRow(a, r) {
+      const e = Number(r[8]) || 0, v = Number(r[9]) || 0, o = Number(r[6]) || 0;
+      if (e <= 0 && v <= 0 && o <= 0) return;
+      a.exp += e; a.vis += v; a.ord += o;
+      a.newc += Number(r[10]) || 0; a.repc += Number(r[11]) || 0;
+      a.days.add(r[0]);
+      a.stores.add(r[1]);
+    }
+    function funFinalize(a) {
+      const daysCnt = Math.max(1, a.days.size);
+      const hasData = a.exp > 0 || a.vis > 0 || a.ord > 0;
+      return {
+        exp: a.exp, vis: a.vis, ord: a.ord, newc: a.newc, repc: a.repc,
+        daysCnt: a.days.size, storesCnt: a.stores.size, hasData,
+        expDaily: a.days.size > 0 ? a.exp / daysCnt : 0,
+        visDaily: a.days.size > 0 ? a.vis / daysCnt : 0,
+        ordDaily: a.days.size > 0 ? a.ord / daysCnt : 0,
+        convV: a.exp > 0 ? a.vis / a.exp : null,
+        convO: a.vis > 0 ? a.ord / a.vis : null,
+        convAll: a.exp > 0 ? a.ord / a.exp : null,
+      };
+    }
+    function funFmtCnt(n) {
+      if (n == null || !isFinite(n)) return "—";
+      const a = Math.abs(n);
+      if (a >= 100000) return `${(n / 10000).toFixed(1)}万`;
+      if (a >= 10000) return `${(n / 10000).toFixed(2)}万`;
+      return nf(Math.round(n));
+    }
+    function funFmtRate(r, d = 2) {
+      if (r == null || !isFinite(r)) return "—";
+      return `${(r * 100).toFixed(d)}%`;
+    }
+    function funPpVal(cur, prev) {
+      if (cur == null || prev == null || !isFinite(cur) || !isFinite(prev)) return null;
+      return (cur - prev) * 100;
+    }
+    function funFmtPp(cur, prev, d = 2) {
+      const pp = funPpVal(cur, prev);
+      if (pp == null) return "—";
+      const sign = pp > 0.005 ? "+" : "";
+      const val = Math.abs(pp) < 0.005 ? 0 : pp;
+      return `${sign}${val.toFixed(d)}pp`;
+    }
+    function funPpCls(cur, prev) {
+      const pp = funPpVal(cur, prev);
+      if (pp == null || Math.abs(pp) < 0.05) return "delta-flat";
+      return pp > 0 ? "delta-up" : "delta-dn";
+    }
+    function funVolDeltaHtml(curDaily, prevDaily, hasPrev) {
+      if (!hasPrev || prevDaily == null || prevDaily <= 0 || !isFinite(curDaily)) return `<span class="delta-flat">无上期</span>`;
+      const r = (curDaily - prevDaily) / prevDaily;
+      const pv = r * 100;
+      if (Math.abs(pv) < 0.1) return `<span class="delta-flat">0.0%</span>`;
+      return `<span class="${pv > 0 ? "delta-up" : "delta-dn"}">${pv > 0 ? "↑" : "↓"}${Math.abs(pv).toFixed(1)}%</span>`;
+    }
+    function funMedian(arr) {
+      const s = arr.filter((x) => x != null && isFinite(x)).sort((a, b) => a - b);
+      if (!s.length) return null;
+      const mid = Math.floor(s.length / 2);
+      return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+    }
+    function funDiagTag(cur, prev, medV, medO) {
+      const ePp = prev && prev.hasData ? funPpVal(cur.convV, prev.convV) : null;
+      const oPp = prev && prev.hasData ? funPpVal(cur.convO, prev.convO) : null;
+      if (ePp != null && oPp != null && ePp <= -0.5 && oPp <= -2.0) return { label: "双率下滑", cls: "err" };
+      if (ePp != null && ePp <= -0.5) return { label: "入店率↓", cls: "warn" };
+      if (oPp != null && oPp <= -2.0) return { label: "下单率↓", cls: "warn" };
+      if (medV != null && medO != null && cur.convV != null && cur.convO != null) {
+        if (cur.convV >= medV && cur.convO >= medO) return { label: "双高标杆", cls: "ok" };
+        if (cur.convV < medV && cur.convO < medO) return { label: "双低急诊", cls: "err" };
+      }
+      if (ePp != null && ePp >= 0.5 && oPp != null && oPp >= 1.5) return { label: "双率提升", cls: "ok" };
+      return { label: "运行平稳", cls: "mute" };
+    }
+
+    // Mini sparkline inside L4 platform cards
+    function buildFunnelMiniSparkSvg(vals, col) {
+      const clean = vals.map((v, i) => ({ v, i })).filter((x) => x.v != null && isFinite(x.v));
+      if (clean.length < 2) return `<svg width="96" height="22" viewBox="0 0 96 22"><line x1="2" y1="11" x2="94" y2="11" stroke="var(--border-strong)" stroke-dasharray="2,2"/></svg>`;
+      const W = 96, H = 22, p = 2;
+      const ys = clean.map((x) => x.v);
+      const lo = Math.min(...ys), hi = Math.max(...ys), sp = Math.max(1e-6, hi - lo);
+      const maxI = Math.max(1, vals.length - 1);
+      const pts = clean.map((x) => `${(p + (x.i / maxI) * (W - p * 2)).toFixed(1)},${(p + (1 - (x.v - lo) / sp) * (H - p * 2)).toFixed(1)}`);
+      const last = clean[clean.length - 1];
+      const lx = p + (last.i / maxI) * (W - p * 2);
+      const ly = p + (1 - (last.v - lo) / sp) * (H - p * 2);
+      return `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" style="flex-shrink:0;overflow:visible;">
+        <polyline points="${pts.join(" ")}" fill="none" stroke="${col}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="2.3" fill="${col}"/>
+      </svg>`;
+    }
+
+    // SVG Chart 1: 流量与转化趋势图（三平台对比折线 / 综合曝光+双转化率组合图）
+    function buildFunnelTrendSvg(dailyPts, metric, mode) {
+      if (!dailyPts.length) return `<div style="padding:36px;text-align:center;font-size:12.5px;color:var(--ink-3);">当前筛选周期内暂无日度流量数据</div>`;
+      const ink3 = cssVar("--ink-3", "#6E788A");
+      const gridCol = cssVar("--border", "rgba(20,24,31,0.10)");
+      const tealCol = cssVar("--teal", "#1C6E7D");
+      const accCol = cssVar("--accent", "#C83E2B");
+      const barCol = cssVar("--border-strong", "rgba(100,116,139,0.28)");
+
+      const W = 820, H = 278;
+      const padL = 54, padR = mode === "total" ? 50 : 20, padT = 26, padB = 34;
+      const plotW = W - padL - padR, plotH = H - padT - padB;
+      const n = dailyPts.length;
+      const sx = (i) => n <= 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW;
+      const tickStep = Math.max(1, Math.ceil(n / 9));
+
+      const metricFmt = (v) => {
+        if (v == null || !isFinite(v)) return "—";
+        if (metric === "exp" || metric === "vis") return funFmtCnt(v);
+        return `${(v * 100).toFixed(metric === "convO" ? 1 : 2)}%`;
+      };
+
+      let out = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="min-width:560px;max-width:100%;height:auto;display:block;" role="img" aria-label="流量转化趋势图">`;
+
+      if (mode === "total") {
+        // Dual-view combo: exposure bars (bottom scaled) + Enter rate & Order rate lines
+        const maxExp = Math.max(1, ...dailyPts.map((d) => d.tot.exp));
+        const evVals = dailyPts.map((d) => d.tot.convV).filter((v) => v != null && isFinite(v));
+        const ovVals = dailyPts.map((d) => d.tot.convO).filter((v) => v != null && isFinite(v));
+        const evLo = evVals.length ? Math.max(0, Math.min(...evVals) * 0.8) : 0;
+        const evHi = evVals.length ? Math.max(evLo + 0.01, Math.max(...evVals) * 1.15) : 0.1;
+        const ovLo = ovVals.length ? Math.max(0, Math.min(...ovVals) * 0.8) : 0;
+        const ovHi = ovVals.length ? Math.max(ovLo + 0.05, Math.max(...ovVals) * 1.15) : 0.5;
+        const syE = (v) => padT + (1 - (v - evLo) / (evHi - evLo)) * plotH;
+        const syO = (v) => padT + (1 - (v - ovLo) / (ovHi - ovLo)) * plotH;
+        const bw = Math.max(4, Math.min(28, (plotW / Math.max(1, n)) * 0.56));
+
+        for (let i = 0; i <= 4; i++) {
+          const y = padT + (plotH * i) / 4;
+          const ev = evHi - ((evHi - evLo) * i) / 4;
+          const ov = ovHi - ((ovHi - ovLo) * i) / 4;
+          out += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${gridCol}" stroke-dasharray="${i === 4 ? "none" : "3,3"}"/>`;
+          out += `<text x="${padL - 7}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="${tealCol}">${(ev * 100).toFixed(1)}%</text>`;
+          out += `<text x="${W - padR + 7}" y="${(y + 4).toFixed(1)}" text-anchor="start" font-size="10" fill="${accCol}">${(ov * 100).toFixed(1)}%</text>`;
+        }
+        // Exposure bars occupy bottom 45% for clean visual separation
+        dailyPts.forEach((d, i) => {
+          const bh = Math.max(1, (d.tot.exp / maxExp) * (plotH * 0.44));
+          const x = sx(i) - bw / 2;
+          const y = padT + plotH - bh;
+          out += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="2.5" fill="${barCol}" fill-opacity="0.32"/>`;
+        });
+        const evPts = [], ovPts = [];
+        dailyPts.forEach((d, i) => {
+          if (d.tot.convV != null) evPts.push(`${sx(i).toFixed(1)},${syE(d.tot.convV).toFixed(1)}`);
+          if (d.tot.convO != null) ovPts.push(`${sx(i).toFixed(1)},${syO(d.tot.convO).toFixed(1)}`);
+        });
+        if (evPts.length >= 2) out += `<polyline points="${evPts.join(" ")}" fill="none" stroke="${tealCol}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>`;
+        if (ovPts.length >= 2) out += `<polyline points="${ovPts.join(" ")}" fill="none" stroke="${accCol}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>`;
+
+        dailyPts.forEach((d, i) => {
+          const x = sx(i);
+          const tip = `<b>${esc(d.date)}</b>${d.isSpike ? ` <span style="color:#B45309;">(峰值日)</span>` : ""}<br/>曝光：${funFmtCnt(d.tot.exp)} · 进店：${funFmtCnt(d.tot.vis)} · 订单：${nf(d.tot.ord)}<br/>入店率：<b>${funFmtRate(d.tot.convV, 2)}</b> · 下单率：<b>${funFmtRate(d.tot.convO, 1)}</b><br/>总转化率：${funFmtRate(d.tot.convAll, 2)}`;
+          if (d.tot.convV != null) out += `<circle cx="${x.toFixed(1)}" cy="${syE(d.tot.convV).toFixed(1)}" r="3" fill="${tealCol}"/>`;
+          if (d.tot.convO != null) out += `<circle cx="${x.toFixed(1)}" cy="${syO(d.tot.convO).toFixed(1)}" r="3" fill="${accCol}"/>`;
+          const hitW = Math.max(10, plotW / Math.max(1, n));
+          out += `<rect x="${(x - hitW / 2).toFixed(1)}" y="${padT}" width="${hitW.toFixed(1)}" height="${plotH}" fill="transparent" data-tip="${esc(tip)}" style="cursor:crosshair;"/>`;
+          if (i % tickStep === 0 || i === n - 1) {
+            out += `<text x="${x.toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="10" fill="${ink3}">${esc(d.date.slice(5))}</text>`;
+          }
+        });
+      } else {
+        // 3-platform comparison lines
+        const platIds = S.plat === "all" ? [0, 1, 2] : [Number(S.plat)];
+        const allVals = [];
+        dailyPts.forEach((d) => {
+          platIds.forEach((pi) => {
+            const v = d.plats[pi][metric];
+            if (v != null && isFinite(v)) allVals.push(v);
+          });
+        });
+        const isRate = metric === "convV" || metric === "convO" || metric === "convAll";
+        const lo = isRate && allVals.length ? Math.max(0, Math.min(...allVals) * 0.85) : 0;
+        const hi = allVals.length ? Math.max(lo + (isRate ? 0.005 : 1), Math.max(...allVals) * 1.12) : (isRate ? 0.1 : 100);
+        const sy = (v) => padT + (1 - (v - lo) / (hi - lo)) * plotH;
+
+        for (let i = 0; i <= 4; i++) {
+          const tv = hi - ((hi - lo) * i) / 4;
+          const y = padT + (plotH * i) / 4;
+          out += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${gridCol}" stroke-dasharray="${i === 4 ? "none" : "3,3"}"/>`;
+          out += `<text x="${padL - 7}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="${ink3}">${esc(metricFmt(tv))}</text>`;
+        }
+
+        platIds.forEach((pi) => {
+          const col = varPlatColor(pi);
+          const pts = [];
+          dailyPts.forEach((d, i) => {
+            const v = d.plats[pi][metric];
+            if (v != null && isFinite(v)) pts.push(`${sx(i).toFixed(1)},${sy(v).toFixed(1)}`);
+          });
+          if (pts.length >= 2) out += `<polyline points="${pts.join(" ")}" fill="none" stroke="${col}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>`;
+          dailyPts.forEach((d, i) => {
+            const v = d.plats[pi][metric];
+            if (v != null && isFinite(v) && n <= 35) {
+              out += `<circle cx="${sx(i).toFixed(1)}" cy="${sy(v).toFixed(1)}" r="2.7" fill="${col}"/>`;
+            }
+          });
+        });
+
+        const plats = RAW.meta.platforms || ["美团外卖", "淘宝闪购", "京东外卖"];
+        dailyPts.forEach((d, i) => {
+          const x = sx(i);
+          const lines = platIds.map((pi) => {
+            const pm = d.plats[pi];
+            return `${shortPlat(plats[pi])}：<b>${esc(metricFmt(pm[metric]))}</b>（入${funFmtRate(pm.convV, 2)} / 下${funFmtRate(pm.convO, 1)}）`;
+          }).join("<br/>");
+          const tip = `<b>${esc(d.date)}</b>${d.isSpike ? ` <span style="color:#B45309;">(峰值日)</span>` : ""}<br/>${lines}`;
+          const hitW = Math.max(10, plotW / Math.max(1, n));
+          out += `<rect x="${(x - hitW / 2).toFixed(1)}" y="${padT}" width="${hitW.toFixed(1)}" height="${plotH}" fill="transparent" data-tip="${esc(tip)}" style="cursor:crosshair;"/>`;
+          if (i % tickStep === 0 || i === n - 1) {
+            out += `<text x="${x.toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="10" fill="${ink3}">${esc(d.date.slice(5))}</text>`;
+          }
+        });
+      }
+      out += `</svg>`;
+      return out;
+    }
+
+    // Visual Chart 2: 三级漏斗阶梯与瓶颈诊断（曝光 → 进店 → 下单）
+    function buildFunnelStageHtml(curM, prevM, hasPrev) {
+      const stages = [
+        { k: "曝光量", val: funFmtCnt(curM.exp), daily: `日均 ${funFmtCnt(curM.expDaily)}`, pctW: 100, col: "var(--c3)", dHtml: funVolDeltaHtml(curM.expDaily, prevM.expDaily, hasPrev) },
+        { k: "进店人数", val: funFmtCnt(curM.vis), daily: `日均 ${funFmtCnt(curM.visDaily)}`, pctW: curM.exp > 0 ? Math.max(10, Math.min(82, Math.sqrt(curM.vis / curM.exp) * 145)) : 10, col: "var(--teal)", dHtml: funVolDeltaHtml(curM.visDaily, prevM.visDaily, hasPrev) },
+        { k: "有效订单", val: `${nf(curM.ord)}单`, daily: `日均 ${nf(Math.round(curM.ordDaily))}单`, pctW: curM.exp > 0 ? Math.max(6, Math.min(62, Math.sqrt(curM.ord / curM.exp) * 145)) : 6, col: "var(--accent)", dHtml: funVolDeltaHtml(curM.ordDaily, prevM.ordDaily, hasPrev) },
+      ];
+      const bridge = (label, rate, prevRate, d) => {
+        const cls = hasPrev ? funPpCls(rate, prevRate) : "delta-flat";
+        const pp = hasPrev ? funFmtPp(rate, prevRate, d) : "无上期";
+        return `<div class="fun-conv-bridge">
+          <span>↓ ${esc(label)}</span>
+          <span><b style="color:var(--ink);font-size:13px;">${funFmtRate(rate, d)}</b> <span class="${cls}" style="font-weight:700;margin-left:4px;">${esc(pp)}</span></span>
+        </div>`;
+      };
+      return `<div class="fun-stage-wrap">
+        <div class="fun-stage-row">
+          <div style="display:flex;align-items:center;justify-content:space-between;font-size:12.5px;"><b>1. ${stages[0].k}</b><span><b>${stages[0].val}</b> <span style="color:var(--ink-3);font-size:11px;">(${stages[0].daily})</span> ${stages[0].dHtml}</span></div>
+          <div class="fun-stage-bar"><div class="fun-stage-fill" style="width:${stages[0].pctW}%;background:${stages[0].col};"></div></div>
+        </div>
+        ${bridge("入店转化率（进店 ÷ 曝光）", curM.convV, prevM.convV, 2)}
+        <div class="fun-stage-row">
+          <div style="display:flex;align-items:center;justify-content:space-between;font-size:12.5px;"><b>2. ${stages[1].k}</b><span><b>${stages[1].val}</b> <span style="color:var(--ink-3);font-size:11px;">(${stages[1].daily})</span> ${stages[1].dHtml}</span></div>
+          <div class="fun-stage-bar"><div class="fun-stage-fill" style="width:${stages[1].pctW.toFixed(1)}%;background:${stages[1].col};"></div></div>
+        </div>
+        ${bridge("下单转化率（订单 ÷ 进店）", curM.convO, prevM.convO, 1)}
+        <div class="fun-stage-row">
+          <div style="display:flex;align-items:center;justify-content:space-between;font-size:12.5px;"><b>3. ${stages[2].k}</b><span><b>${stages[2].val}</b> <span style="color:var(--ink-3);font-size:11px;">(${stages[2].daily})</span> ${stages[2].dHtml}</span></div>
+          <div class="fun-stage-bar"><div class="fun-stage-fill" style="width:${stages[2].pctW.toFixed(1)}%;background:${stages[2].col};"></div></div>
+        </div>
+        <div style="padding:7px 10px;border-radius:8px;background:var(--surface-3);font-size:12px;display:flex;align-items:center;justify-content:space-between;">
+          <span style="color:var(--ink-2);">曝光→下单总转化率</span>
+          <span><b>${funFmtRate(curM.convAll, 2)}</b> ${hasPrev ? `<span class="${funPpCls(curM.convAll, prevM.convAll)}" style="font-weight:700;margin-left:4px;">${funFmtPp(curM.convAll, prevM.convAll, 2)}</span>` : ""}</span>
+        </div>
+      </div>`;
+    }
+
+    // SVG Chart 3: L2 区域入店率 & 下单率变化双向发散条形图
+    function buildFunnelRegionSvg(regList, pickedKey) {
+      if (!regList.length) return `<div style="padding:26px;text-align:center;font-size:12.5px;color:var(--ink-3);">暂无区域流量数据</div>`;
+      const tealCol = cssVar("--teal", "#1C6E7D");
+      const accCol = cssVar("--accent", "#C83E2B");
+      const ink = cssVar("--ink", "#14181F");
+      const ink3 = cssVar("--ink-3", "#6E788A");
+      const gridCol = cssVar("--border-strong", "rgba(20,24,31,0.20)");
+
+      const rowH = 38;
+      const W = 500;
+      const padL = 72, padR = 114, padT = 20, padB = 14;
+      const H = Math.max(160, padT + padB + regList.length * rowH);
+      const plotW = W - padL - padR;
+      const midX = padL + plotW / 2;
+      const halfW = plotW / 2 - 4;
+      const maxE = Math.max(0.5, ...regList.map((r) => Math.abs(r.enterPp || 0)));
+      const maxO = Math.max(1.5, ...regList.map((r) => Math.abs(r.orderPp || 0)));
+
+      let out = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:100%;height:auto;display:block;" role="img" aria-label="区域转化率变化发散图">`;
+      out += `<line x1="${midX.toFixed(1)}" y1="${padT - 6}" x2="${midX.toFixed(1)}" y2="${H - padB}" stroke="${gridCol}"/>`;
+      out += `<text x="${midX.toFixed(1)}" y="${padT - 8}" text-anchor="middle" font-size="9.5" fill="${ink3}">0pp</text>`;
+      regList.forEach((r, idx) => {
+        const cy = padT + idx * rowH + rowH / 2;
+        const ePp = r.enterPp || 0, oPp = r.orderPp || 0;
+        const eW = r.enterPp != null ? Math.max(2, (Math.abs(ePp) / maxE) * halfW) : 0;
+        const oW = r.orderPp != null ? Math.max(2, (Math.abs(oPp) / maxO) * halfW) : 0;
+        const eX = ePp >= 0 ? midX : midX - eW;
+        const oX = oPp >= 0 ? midX : midX - oW;
+        const isSel = pickedKey && pickedKey === r.key;
+        const tip = `<b>${esc(r.label)}</b>（${r.stores}店）<br/>曝光日均：${funFmtCnt(r.cur.expDaily)} · 进店日均：${funFmtCnt(r.cur.visDaily)}<br/>入店率：<b>${funFmtRate(r.cur.convV, 2)}</b>（${r.enterPp != null ? `${ePp > 0 ? "+" : ""}${ePp.toFixed(2)}pp` : "无上期"}）<br/>下单率：<b>${funFmtRate(r.cur.convO, 1)}</b>（${r.orderPp != null ? `${oPp > 0 ? "+" : ""}${oPp.toFixed(1)}pp` : "无上期"}）<br/><span style="opacity:.75;">点击筛选该区域门店</span>`;
+        out += `<g class="chart-bar" style="cursor:pointer;" data-fun-reg="${esc(r.key)}" data-tip="${esc(tip)}">`;
+        if (isSel) out += `<rect x="2" y="${(cy - rowH / 2 + 2).toFixed(1)}" width="${W - 4}" height="${rowH - 4}" rx="6" fill="${accCol}" fill-opacity="0.10" stroke="${accCol}" stroke-opacity="0.45"/>`;
+        out += `<rect x="2" y="${(cy - rowH / 2 + 2).toFixed(1)}" width="${W - 4}" height="${rowH - 4}" rx="6" fill="transparent"/>`;
+        out += `<text x="${padL - 8}" y="${(cy + 4).toFixed(1)}" text-anchor="end" font-size="11.5" font-weight="${isSel ? 700 : 600}" fill="${isSel ? accCol : ink}">${esc(r.label)}</text>`;
+        if (eW > 0) out += `<rect x="${eX.toFixed(1)}" y="${(cy - 9).toFixed(1)}" width="${eW.toFixed(1)}" height="7.5" rx="2.5" fill="${tealCol}"/>`;
+        if (oW > 0) out += `<rect x="${oX.toFixed(1)}" y="${(cy + 1.5).toFixed(1)}" width="${oW.toFixed(1)}" height="7.5" rx="2.5" fill="${accCol}"/>`;
+        out += `<text x="${W - 6}" y="${(cy - 1.5).toFixed(1)}" text-anchor="end" font-size="9.5" font-weight="600" fill="${tealCol}">入${funFmtRate(r.cur.convV, 2)} ${r.enterPp != null ? (ePp > 0 ? "+" : "") + ePp.toFixed(2) : ""}</text>`;
+        out += `<text x="${W - 6}" y="${(cy + 10).toFixed(1)}" text-anchor="end" font-size="9.5" font-weight="600" fill="${accCol}">下${funFmtRate(r.cur.convO, 1)} ${r.orderPp != null ? (oPp > 0 ? "+" : "") + oPp.toFixed(1) : ""}</text>`;
+        out += `</g>`;
+      });
+      out += `</svg>`;
+      return out;
+    }
+
+    // SVG Chart 4: L3 门店转化四象限气泡图（X=入店率, Y=下单率, R=日均曝光）
+    function buildFunnelScatterSvg(storeRows, selectedStoreIdx) {
+      const valid = storeRows.filter((s) => s.cur.convV != null && s.cur.convO != null && s.cur.expDaily > 0);
+      if (valid.length < 2) return `<div style="padding:36px;text-align:center;font-size:12.5px;color:var(--ink-3);">可用门店不足，无法绘制四象限散点图</div>`;
+      const okCol = cssVar("--ok", "#15803D");
+      const errCol = cssVar("--err", "#BE123C");
+      const muteCol = cssVar("--ink-3", "#6E788A");
+      const gridCol = cssVar("--border-strong", "rgba(20,24,31,0.18)");
+      const accCol = cssVar("--accent", "#C83E2B");
+      const ink2 = cssVar("--ink-2", "#4A5464");
+
+      const W = 640, H = 300;
+      const padL = 52, padR = 22, padT = 24, padB = 38;
+      const plotW = W - padL - padR, plotH = H - padT - padB;
+      const xs = valid.map((s) => s.cur.convV);
+      const ys = valid.map((s) => s.cur.convO);
+      const medX = funMedian(xs), medY = funMedian(ys);
+      const xMin = Math.max(0, Math.min(...xs) * 0.88), xMax = Math.max(xMin + 0.01, Math.max(...xs) * 1.08);
+      const yMin = Math.max(0, Math.min(...ys) * 0.88), yMax = Math.max(yMin + 0.05, Math.max(...ys) * 1.08);
+      const maxExp = Math.max(1, ...valid.map((s) => s.cur.expDaily));
+      const sx = (v) => padL + ((v - xMin) / (xMax - xMin)) * plotW;
+      const sy = (v) => padT + (1 - (v - yMin) / (yMax - yMin)) * plotH;
+      const mx = sx(medX), my = sy(medY);
+
+      let out = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="min-width:460px;max-width:100%;height:auto;display:block;" role="img" aria-label="门店流量转化四象限图">`;
+      // Quadrant subtle shading & labels
+      out += `<rect x="${mx.toFixed(1)}" y="${padT}" width="${(W - padR - mx).toFixed(1)}" height="${(my - padT).toFixed(1)}" fill="${okCol}" fill-opacity="0.045"/>`;
+      out += `<rect x="${padL}" y="${my.toFixed(1)}" width="${(mx - padL).toFixed(1)}" height="${(H - padB - my).toFixed(1)}" fill="${errCol}" fill-opacity="0.045"/>`;
+      out += `<rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="none" stroke="${gridCol}" stroke-opacity="0.5"/>`;
+      out += `<line x1="${mx.toFixed(1)}" y1="${padT}" x2="${mx.toFixed(1)}" y2="${H - padB}" stroke="${gridCol}" stroke-dasharray="4,3"/>`;
+      out += `<line x1="${padL}" y1="${my.toFixed(1)}" x2="${W - padR}" y2="${my.toFixed(1)}" stroke="${gridCol}" stroke-dasharray="4,3"/>`;
+
+      out += `<text x="${W - padR - 6}" y="${padT + 14}" text-anchor="end" font-size="10.5" font-weight="600" fill="${okCol}">双高标杆</text>`;
+      out += `<text x="${padL + 6}" y="${padT + 14}" text-anchor="start" font-size="10.5" font-weight="600" fill="${ink2}">进店弱 · 下单强</text>`;
+      out += `<text x="${W - padR - 6}" y="${H - padB - 7}" text-anchor="end" font-size="10.5" font-weight="600" fill="${ink2}">进店强 · 下单弱</text>`;
+      out += `<text x="${padL + 6}" y="${H - padB - 7}" text-anchor="start" font-size="10.5" font-weight="600" fill="${errCol}">双低急诊</text>`;
+
+      // Axis ticks
+      for (let i = 0; i <= 4; i++) {
+        const xv = xMin + ((xMax - xMin) * i) / 4;
+        const yv = yMin + ((yMax - yMin) * i) / 4;
+        out += `<text x="${sx(xv).toFixed(1)}" y="${H - padB + 15}" text-anchor="middle" font-size="10" fill="${muteCol}">${(xv * 100).toFixed(1)}%</text>`;
+        out += `<text x="${padL - 7}" y="${(sy(yv) + 3.5).toFixed(1)}" text-anchor="end" font-size="10" fill="${muteCol}">${(yv * 100).toFixed(0)}%</text>`;
+      }
+      out += `<text x="${padL + plotW / 2}" y="${H - 6}" text-anchor="middle" font-size="10.5" fill="${ink2}">入店转化率（中位数 ${(medX * 100).toFixed(2)}%）</text>`;
+      out += `<text x="14" y="${padT + plotH / 2}" text-anchor="middle" font-size="10.5" fill="${ink2}" transform="rotate(-90 14 ${padT + plotH / 2})">下单率（中位数 ${(medY * 100).toFixed(1)}%）</text>`;
+
+      valid.forEach((s) => {
+        const cx = sx(s.cur.convV), cy = sy(s.cur.convO);
+        const rad = 5 + Math.sqrt(s.cur.expDaily / maxExp) * 12;
+        const isSel = selectedStoreIdx === s.i;
+        let col = muteCol;
+        if (s.enterPp != null || s.orderPp != null) {
+          if ((s.enterPp != null && s.enterPp <= -0.5) || (s.orderPp != null && s.orderPp <= -2.0)) col = errCol;
+          else if ((s.enterPp != null && s.enterPp >= 0.3) || (s.orderPp != null && s.orderPp >= 1.5)) col = okCol;
+        }
+        const tip = `<b>${esc(maskName(s.name))}</b>（${esc(s.city)}·${esc(s.owner)}）<br/>日均曝光：${funFmtCnt(s.cur.expDaily)} · 日均进店：${funFmtCnt(s.cur.visDaily)}<br/>入店率：<b>${funFmtRate(s.cur.convV, 2)}</b>（${s.enterPp != null ? `${s.enterPp > 0 ? "+" : ""}${s.enterPp.toFixed(2)}pp` : "无上期"}）<br/>下单率：<b>${funFmtRate(s.cur.convO, 1)}</b>（${s.orderPp != null ? `${s.orderPp > 0 ? "+" : ""}${s.orderPp.toFixed(1)}pp` : "无上期"}）<br/><span style="opacity:.75;">点击查看三平台转化明细</span>`;
+        out += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${rad.toFixed(1)}" fill="${col}" fill-opacity="${isSel ? "0.90" : "0.52"}" stroke="${isSel ? accCol : col}" stroke-width="${isSel ? "2.6" : "1.2"}" style="cursor:pointer;" data-fun-store="${s.i}" data-tip="${esc(tip)}"/>`;
+        if (isSel || rad >= 13.5) {
+          out += `<text x="${cx.toFixed(1)}" y="${(cy - rad - 3).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="${isSel ? 700 : 500}" fill="${isSel ? accCol : ink2}" pointer-events="none">${esc(maskName(s.name).slice(0, 6))}</text>`;
+        }
+      });
+      out += `</svg>`;
+      return out;
+    }
+
+    function renderFunnel() {
+      const w = windowIndices();
+      const sp = spikeSet();
+      const hasPrev = w.p0 >= 0 && w.p1 >= w.p0;
+      const pIdx = S.plat === "all" ? null : Number(S.plat);
+      const plats = RAW.meta.platforms || ["美团外卖", "淘宝闪购", "京东外卖"];
+
+      // Detect spike days inside current or previous window when not excluded
+      const spikeHitDates = [];
+      if (!S.noSpike && RAW.meta && RAW.meta.spike_days) {
+        RAW.meta.spike_days.forEach((sd) => {
+          if ((sd.di >= w.d0 && sd.di <= w.d1) || (hasPrev && sd.di >= w.p0 && sd.di <= w.p1)) {
+            spikeHitDates.push(`${sd.date}（${sd.ratio}×）`);
+          }
+        });
+      }
+
+      // Single pass aggregate for L1, L2, L3 (respecting top filters)
+      const brandCur = funNewAgg(), brandPrev = funNewAgg();
+      const stCurMap = new Map(), stPrevMap = new Map();
+      const stPlatCur = new Map(), stPlatPrev = new Map(); // si -> [a0, a1, a2]
+      const regCur = new Map(), regPrev = new Map();
+      const dailyMap = new Map(); // di -> { tot, plats:[a0,a1,a2] }
+
+      const getArr3 = (mp, k) => {
+        let arr = mp.get(k);
+        if (!arr) { arr = [funNewAgg(), funNewAgg(), funNewAgg()]; mp.set(k, arr); }
+        return arr;
+      };
+      const getReg = (mp, k) => {
+        let a = mp.get(k);
+        if (!a) { a = funNewAgg(); mp.set(k, a); }
+        return a;
+      };
+
+      const selValidIdx = S.funSelectedStoreIdx != null && RAW.stores[S.funSelectedStoreIdx] && matchStoreMeta(RAW.stores[S.funSelectedStoreIdx]) ? S.funSelectedStoreIdx : null;
+      const rawSpikeSetAll = new Set(((RAW.meta && RAW.meta.spike_days) || []).map((s) => s.di));
+
+      for (let i = 0; i < RAW.rows.length; i++) {
+        const r = RAW.rows[i];
+        const di = r[0], si = r[1], pi = r[2];
+        if (sp.has(di)) continue;
+        const st = RAW.stores[si];
+        if (!st || !matchStoreMeta(st)) continue;
+        const inCur = di >= w.d0 && di <= w.d1;
+        const inPrev = hasPrev && di >= w.p0 && di <= w.p1;
+        if (!inCur && !inPrev) continue;
+
+        const rKey = S.funRegMode === "owner" ? normOwner(st.owner) : normCity(st.city);
+        // L4 store×plat always tracks all 3 platforms so platform comparison works even when S.plat is filtered
+        if (inCur) {
+          funAddRow(getArr3(stPlatCur, si)[pi], r);
+        } else if (inPrev) {
+          funAddRow(getArr3(stPlatPrev, si)[pi], r);
+        }
+        // Respect S.plat for brand/region/store aggregates
+        if (pIdx !== null && pi !== pIdx) continue;
+        if (inCur) {
+          funAddRow(brandCur, r);
+          funAddRow(getReg(regCur, rKey), r);
+          funAddRow(getReg(stCurMap, si), r);
+        } else if (inPrev) {
+          funAddRow(brandPrev, r);
+          funAddRow(getReg(regPrev, rKey), r);
+          funAddRow(getReg(stPrevMap, si), r);
+        }
+      }
+
+      const bCurM = funFinalize(brandCur), bPrevM = funFinalize(brandPrev);
+
+      // Build L3 storeRows
+      const allSi = new Set([...stCurMap.keys(), ...stPrevMap.keys()]);
+      const storeRows = [];
+      allSi.forEach((si) => {
+        const st = RAW.stores[si];
+        if (!st) return;
+        const curM = funFinalize(stCurMap.get(si) || funNewAgg());
+        const prevM = funFinalize(stPrevMap.get(si) || funNewAgg());
+        if (!curM.hasData && !prevM.hasData) return;
+        const rKey = S.funRegMode === "owner" ? normOwner(st.owner) : normCity(st.city);
+        const pCurArr = (stPlatCur.get(si) || [funNewAgg(), funNewAgg(), funNewAgg()]).map(funFinalize);
+        const pPrevArr = (stPlatPrev.get(si) || [funNewAgg(), funNewAgg(), funNewAgg()]).map(funFinalize);
+        storeRows.push({
+          i: si, name: st.name, city: normCity(st.city), owner: normOwner(st.owner), regKey: rKey,
+          cur: curM, prev: prevM,
+          enterPp: hasPrev && prevM.hasData ? funPpVal(curM.convV, prevM.convV) : null,
+          orderPp: hasPrev && prevM.hasData ? funPpVal(curM.convO, prevM.convO) : null,
+          allPp: hasPrev && prevM.hasData ? funPpVal(curM.convAll, prevM.convAll) : null,
+          platsCur: pCurArr, platsPrev: pPrevArr,
+        });
+      });
+      const medEnter = funMedian(storeRows.map((s) => s.cur.convV));
+      const medOrder = funMedian(storeRows.map((s) => s.cur.convO));
+      storeRows.forEach((s) => { s.diag = funDiagTag(s.cur, s.prev, medEnter, medOrder); });
+
+      // Build L2 regList
+      const allRegKeys = new Set([...regCur.keys(), ...regPrev.keys()]);
+      const regList = [...allRegKeys].map((key) => {
+        const curM = funFinalize(regCur.get(key) || funNewAgg());
+        const prevM = funFinalize(regPrev.get(key) || funNewAgg());
+        const cnt = storeRows.filter((s) => s.regKey === key).length;
+        return {
+          key, label: key, stores: cnt, cur: curM, prev: prevM,
+          enterPp: hasPrev && prevM.hasData ? funPpVal(curM.convV, prevM.convV) : null,
+          orderPp: hasPrev && prevM.hasData ? funPpVal(curM.convO, prevM.convO) : null,
+        };
+      }).sort((a, b) => (b.enterPp ?? -999) - (a.enterPp ?? -999));
+
+      // Scope for trend chart & L4 three-platform panel
+      const pickedReg = S.funRegPick && allRegKeys.has(S.funRegPick) ? S.funRegPick : "";
+      const scopeLabel = selValidIdx != null
+        ? `单店：${maskName(RAW.stores[selValidIdx].name)}`
+        : (pickedReg ? `${S.funRegMode === "owner" ? "负责人" : "城市"}：${pickedReg}` : "全品牌总盘");
+
+      const platCurAgg = [funNewAgg(), funNewAgg(), funNewAgg()];
+      const platPrevAgg = [funNewAgg(), funNewAgg(), funNewAgg()];
+      for (let i = 0; i < RAW.rows.length; i++) {
+        const r = RAW.rows[i];
+        const di = r[0], si = r[1], pi = r[2];
+        if (sp.has(di)) continue;
+        const st = RAW.stores[si];
+        if (!st || !matchStoreMeta(st)) continue;
+        if (selValidIdx != null && si !== selValidIdx) continue;
+        if (selValidIdx == null && pickedReg) {
+          const rk = S.funRegMode === "owner" ? normOwner(st.owner) : normCity(st.city);
+          if (rk !== pickedReg) continue;
+        }
+        const inCur = di >= w.d0 && di <= w.d1;
+        const inPrev = hasPrev && di >= w.p0 && di <= w.p1;
+        if (inCur) {
+          funAddRow(platCurAgg[pi], r);
+          let dm = dailyMap.get(di);
+          if (!dm) { dm = { di, tot: funNewAgg(), plats: [funNewAgg(), funNewAgg(), funNewAgg()] }; dailyMap.set(di, dm); }
+          funAddRow(dm.plats[pi], r);
+          if (pIdx === null || pi === pIdx) funAddRow(dm.tot, r);
+        } else if (inPrev) {
+          funAddRow(platPrevAgg[pi], r);
+        }
+      }
+
+      const dailyPts = [...dailyMap.values()].sort((a, b) => a.di - b.di).map((dm) => ({
+        di: dm.di,
+        date: RAW.dates[dm.di],
+        isSpike: rawSpikeSetAll.has(dm.di),
+        tot: funFinalize(dm.tot),
+        plats: dm.plats.map(funFinalize),
+      }));
+
+      const platCards = [0, 1, 2].map((pi) => {
+        const curM = funFinalize(platCurAgg[pi]), prevM = funFinalize(platPrevAgg[pi]);
+        return {
+          pi, plat: plats[pi], cur: curM, prev: prevM,
+          enterPp: hasPrev && prevM.hasData ? funPpVal(curM.convV, prevM.convV) : null,
+          orderPp: hasPrev && prevM.hasData ? funPpVal(curM.convO, prevM.convO) : null,
+          allPp: hasPrev && prevM.hasData ? funPpVal(curM.convAll, prevM.convAll) : null,
+          sparkV: dailyPts.map((d) => d.plats[pi].convV),
+          sparkO: dailyPts.map((d) => d.plats[pi].convO),
+        };
+      });
+
+      // Brand-level MT/TB new vs old customer enter rate from daily_ext
+      const extCur = aggExt(w.d0, w.d1, pIdx);
+      const extPrev = hasPrev ? aggExt(w.p0, w.p1, pIdx) : null;
+      const newRateCur = extCur.expNew > 0 ? extCur.visNew / extCur.expNew : null;
+      const oldRateCur = extCur.expOld > 0 ? extCur.visOld / extCur.expOld : null;
+      const newRatePrev = extPrev && extPrev.expNew > 0 ? extPrev.visNew / extPrev.expNew : null;
+      const oldRatePrev = extPrev && extPrev.expOld > 0 ? extPrev.visOld / extPrev.expOld : null;
+
+      // Filter & sort store table
+      const q = (S.funStoreSearch || "").trim().toLowerCase();
+      let tableRows = storeRows.filter((s) => {
+        if (pickedReg && s.regKey !== pickedReg) return false;
+        if (S.funStoreFilter === "dropEnter" && !(s.enterPp != null && s.enterPp < -0.1)) return false;
+        if (S.funStoreFilter === "dropOrder" && !(s.orderPp != null && s.orderPp < -0.5)) return false;
+        if (S.funStoreFilter === "lowConv" && !(medEnter != null && medOrder != null && s.cur.convV != null && s.cur.convO != null && s.cur.convV < medEnter && s.cur.convO < medOrder)) return false;
+        if (q && !s.name.toLowerCase().includes(q) && !s.city.toLowerCase().includes(q) && !s.owner.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      const sorters = {
+        enterDelta: (a, b) => (a.enterPp ?? 999) - (b.enterPp ?? 999),
+        orderDelta: (a, b) => (a.orderPp ?? 999) - (b.orderPp ?? 999),
+        allDelta: (a, b) => (a.allPp ?? 999) - (b.allPp ?? 999),
+        convV: (a, b) => (a.cur.convV ?? 999) - (b.cur.convV ?? 999),
+        convO: (a, b) => (a.cur.convO ?? 999) - (b.cur.convO ?? 999),
+        expDaily: (a, b) => b.cur.expDaily - a.cur.expDaily,
+      };
+      tableRows.sort(sorters[S.funStoreSort] || sorters.enterDelta);
+
+      const selStoreObj = selValidIdx != null ? RAW.stores[selValidIdx] : null;
+      const periodLabel = `${RAW.dates[w.d0]} ~ ${RAW.dates[w.d1]}`;
+      const prevLabel = hasPrev ? `${RAW.dates[w.p0]} ~ ${RAW.dates[w.p1]}` : "无对比期";
+
+      return `
+        <div class="crumb">
+          <span class="on">L1 品牌总盘</span><span>›</span>
+          <span>L2 ${S.funRegMode === "owner" ? "负责人" : "城市"}${pickedReg ? ` (${esc(pickedReg)})` : ""}</span><span>›</span>
+          <span>L3 门店漏斗</span><span>›</span>
+          <span>L4 三平台（美团 / 淘宝 / 京东）</span>
+          <span class="badge b-mute" style="margin-left:auto;">本期 ${esc(periodLabel)} vs 上期 ${esc(prevLabel)}</span>
+        </div>
+
+        ${spikeHitDates.length ? `<div class="verdict verdict-warn">
+          <div class="verdict-head">
+            <div class="verdict-title"><span>⚠️ 当前对比窗口包含冬至极端峰值日</span><span class="badge b-warn">防误判</span></div>
+            <button type="button" class="btn btn-sm btn-primary" id="btnFunNoSpike">一键剔除峰值日</button>
+          </div>
+          <div style="font-size:12.5px;color:var(--ink-2);line-height:1.5;">
+            涉及 ${esc(spikeHitDates.join("、"))}，峰值日入店率约 <b>18.3%</b> 会大幅扭曲均值与环比变化。建议剔除后查看常态流量转化走势。
+          </div>
+        </div>` : ""}
+
+        <div class="g-5">
+          <div class="kpi">
+            <div class="kpi-top"><span class="kpi-label">品牌曝光量</span><span class="badge b-mute" style="font-size:10px;padding:1px 5px;">${bCurM.daysCnt}天</span></div>
+            <div class="kpi-mid"><div class="kpi-val">${funFmtCnt(bCurM.exp)}</div></div>
+            <div class="kpi-foot"><span class="kpi-sub">日均 ${funFmtCnt(bCurM.expDaily)}</span>${funVolDeltaHtml(bCurM.expDaily, bPrevM.expDaily, hasPrev && bPrevM.hasData)}</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-top"><span class="kpi-label">进店人数</span><span class="badge b-mute" style="font-size:10px;padding:1px 5px;">${bCurM.storesCnt}店</span></div>
+            <div class="kpi-mid"><div class="kpi-val">${funFmtCnt(bCurM.vis)}</div></div>
+            <div class="kpi-foot"><span class="kpi-sub">日均 ${funFmtCnt(bCurM.visDaily)}</span>${funVolDeltaHtml(bCurM.visDaily, bPrevM.visDaily, hasPrev && bPrevM.hasData)}</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-top"><span class="kpi-label">入店转化率</span><span class="kpi-help" data-tip="进店人数 ÷ 曝光量（pp 为百分点变化）">?</span></div>
+            <div class="kpi-mid"><div class="kpi-val" style="color:var(--teal);">${funFmtRate(bCurM.convV, 2)}</div></div>
+            <div class="kpi-foot"><span class="kpi-sub">上期 ${hasPrev && bPrevM.hasData ? funFmtRate(bPrevM.convV, 2) : "—"}</span><span class="${hasPrev && bPrevM.hasData ? funPpCls(bCurM.convV, bPrevM.convV) : "delta-flat"}">${hasPrev && bPrevM.hasData ? funFmtPp(bCurM.convV, bPrevM.convV, 2) : "—"}</span></div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-top"><span class="kpi-label">下单转化率</span><span class="kpi-help" data-tip="有效订单数 ÷ 进店人数（pp 为百分点变化）">?</span></div>
+            <div class="kpi-mid"><div class="kpi-val" style="color:var(--accent);">${funFmtRate(bCurM.convO, 1)}</div></div>
+            <div class="kpi-foot"><span class="kpi-sub">上期 ${hasPrev && bPrevM.hasData ? funFmtRate(bPrevM.convO, 1) : "—"}</span><span class="${hasPrev && bPrevM.hasData ? funPpCls(bCurM.convO, bPrevM.convO) : "delta-flat"}">${hasPrev && bPrevM.hasData ? funFmtPp(bCurM.convO, bPrevM.convO, 1) : "—"}</span></div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-top"><span class="kpi-label">总转化率（曝→单）</span><span class="kpi-help" data-tip="有效订单 ÷ 曝光量 = 入店率 × 下单率">?</span></div>
+            <div class="kpi-mid"><div class="kpi-val">${funFmtRate(bCurM.convAll, 2)}</div></div>
+            <div class="kpi-foot"><span class="kpi-sub">订单 ${nf(bCurM.ord)}单</span><span class="${hasPrev && bPrevM.hasData ? funPpCls(bCurM.convAll, bPrevM.convAll) : "delta-flat"}">${hasPrev && bPrevM.hasData ? funFmtPp(bCurM.convAll, bPrevM.convAll, 2) : "—"}</span></div>
+          </div>
+        </div>
+
+        <div class="g-12">
+          <div class="card span-8">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span>L1/L4 流量与转化日趋势</span>
+                  <span class="var-scope-badge">${esc(scopeLabel)}</span>
+                </h2>
+                <p class="card-sub">${S.funTrendMode === "total" ? "柱状为日曝光量，双折线分别为入店转化率（左轴）与下单转化率（右轴）" : "三平台日度走势直比（点击下方区域或门店自动联动范围）"}</p>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                <div class="seg">
+                  <button type="button" data-fun-tmode="plat" class="${S.funTrendMode === "plat" ? "on" : ""}">三平台对比</button>
+                  <button type="button" data-fun-tmode="total" class="${S.funTrendMode === "total" ? "on" : ""}">曝光+双率</button>
+                </div>
+                ${S.funTrendMode === "plat" ? `<div class="seg">
+                  <button type="button" data-fun-metric="exp" class="${S.funTrendMetric === "exp" ? "on" : ""}">曝光</button>
+                  <button type="button" data-fun-metric="vis" class="${S.funTrendMetric === "vis" ? "on" : ""}">进店</button>
+                  <button type="button" data-fun-metric="convV" class="${S.funTrendMetric === "convV" ? "on" : ""}">入店率</button>
+                  <button type="button" data-fun-metric="convO" class="${S.funTrendMetric === "convO" ? "on" : ""}">下单率</button>
+                  <button type="button" data-fun-metric="convAll" class="${S.funTrendMetric === "convAll" ? "on" : ""}">总转化</button>
+                </div>` : ""}
+              </div>
+            </div>
+            <div class="chart-scroll">${buildFunnelTrendSvg(dailyPts, S.funTrendMetric, S.funTrendMode)}</div>
+            <div class="legend" style="margin-top:8px;">
+              ${S.funTrendMode === "total"
+                ? `<span class="legend-item"><span class="legend-sw" style="background:var(--border-strong);"></span>日曝光量（柱）</span><span class="legend-item"><span class="legend-sw" style="background:var(--teal);"></span>入店转化率（左轴）</span><span class="legend-item"><span class="legend-sw" style="background:var(--accent);"></span>下单转化率（右轴）</span>`
+                : `<span class="legend-item"><span class="legend-sw" style="background:var(--c3);"></span>美团外卖</span><span class="legend-item"><span class="legend-sw" style="background:var(--c2);"></span>淘宝闪购</span><span class="legend-item"><span class="legend-sw" style="background:var(--c1);"></span>京东外卖</span>`}
+            </div>
+          </div>
+
+          <div class="card span-4">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">转化漏斗与新老客入店</h2>
+                <p class="card-sub">按日均对比上期，避免剔峰值造成虚假量跌</p>
+              </div>
+            </div>
+            ${buildFunnelStageHtml(bCurM, bPrevM, hasPrev && bPrevM.hasData)}
+            ${(newRateCur != null || oldRateCur != null) ? `<div style="margin-top:10px;padding-top:9px;border-top:1px dashed var(--border-strong);">
+              <div style="font-size:11px;color:var(--ink-3);margin-bottom:6px;">品牌整体新/老客入店率（美团+淘宝口径，京东暂缺）</div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <span class="var-port-pill">新客 <b>${funFmtRate(newRateCur, 2)}</b> ${newRatePrev != null ? `<span class="${funPpCls(newRateCur, newRatePrev)}">${funFmtPp(newRateCur, newRatePrev, 2)}</span>` : ""}</span>
+                <span class="var-port-pill">老客 <b>${funFmtRate(oldRateCur, 2)}</b> ${oldRatePrev != null ? `<span class="${funPpCls(oldRateCur, oldRatePrev)}">${funFmtPp(oldRateCur, oldRatePrev, 2)}</span>` : ""}</span>
+              </div>
+            </div>` : ""}
+          </div>
+        </div>
+
+        <div class="g-12">
+          <div class="card span-5">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">L2 区域转化率变化</h2>
+                <p class="card-sub">上条为入店率 Δpp，下条为下单率 Δpp${pickedReg ? ` · 已筛「${esc(pickedReg)}」` : " · 点击条形筛选"}</p>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                ${pickedReg ? `<button type="button" class="btn btn-sm" id="btnFunRegClear">清除</button>` : ""}
+                <div class="seg">
+                  <button type="button" data-fun-regmode="city" class="${S.funRegMode === "city" ? "on" : ""}">城市</button>
+                  <button type="button" data-fun-regmode="owner" class="${S.funRegMode === "owner" ? "on" : ""}">负责人</button>
+                </div>
+              </div>
+            </div>
+            ${buildFunnelRegionSvg(regList, pickedReg)}
+            <div class="legend" style="margin-top:6px;">
+              <span class="legend-item"><span class="legend-sw" style="background:var(--teal);"></span>入店率变化 (pp)</span>
+              <span class="legend-item"><span class="legend-sw" style="background:var(--accent);"></span>下单率变化 (pp)</span>
+            </div>
+          </div>
+
+          <div class="card span-7">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">L3 门店「入店率 × 下单率」四象限</h2>
+                <p class="card-sub">气泡大小 = 日均曝光 · 绿=提升 / 红=显著回落 · 点击气泡下钻三平台</p>
+              </div>
+              <span class="badge b-mute">${storeRows.length} 店</span>
+            </div>
+            <div class="chart-scroll">${buildFunnelScatterSvg(pickedReg ? storeRows.filter((s) => s.regKey === pickedReg) : storeRows, selValidIdx)}</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">L3→L4 门店流量与转化明细表</h2>
+              <p class="card-sub">共 ${nf(tableRows.length)} 家门店${pickedReg ? `（${esc(pickedReg)}）` : ""} · 点击任意行联动下方三平台卡片与上方趋势图</p>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:7px;">
+              <input id="funStoreSearch" type="search" class="ctrl" style="width:148px;" placeholder="搜门店 / 城市 / 负责人" value="${esc(S.funStoreSearch)}" />
+              <div class="seg">
+                <button type="button" data-fun-sf="all" class="${S.funStoreFilter === "all" ? "on" : ""}">全部</button>
+                <button type="button" data-fun-sf="dropEnter" class="${S.funStoreFilter === "dropEnter" ? "on" : ""}">入店率↓</button>
+                <button type="button" data-fun-sf="dropOrder" class="${S.funStoreFilter === "dropOrder" ? "on" : ""}">下单率↓</button>
+                <button type="button" data-fun-sf="lowConv" class="${S.funStoreFilter === "lowConv" ? "on" : ""}">双低预警</button>
+              </div>
+              <select id="funStoreSort" class="ctrl">
+                <option value="enterDelta" ${S.funStoreSort === "enterDelta" ? "selected" : ""}>按入店率跌幅</option>
+                <option value="orderDelta" ${S.funStoreSort === "orderDelta" ? "selected" : ""}>按下单率跌幅</option>
+                <option value="allDelta" ${S.funStoreSort === "allDelta" ? "selected" : ""}>按总转化跌幅</option>
+                <option value="convV" ${S.funStoreSort === "convV" ? "selected" : ""}>按入店率最低</option>
+                <option value="convO" ${S.funStoreSort === "convO" ? "selected" : ""}>按下单率最低</option>
+                <option value="expDaily" ${S.funStoreSort === "expDaily" ? "selected" : ""}>按日均曝光最高</option>
+              </select>
+            </div>
+          </div>
+          <div class="tbl-wrap" style="max-height:420px;overflow-y:auto;">
+            <table class="dt">
+              <thead style="position:sticky;top:0;z-index:2;">
+                <tr>
+                  <th>门店（城市 · 负责人）</th>
+                  <th class="num">日均曝光</th>
+                  <th class="num">日均进店</th>
+                  <th class="num">入店率 / Δ</th>
+                  <th class="num">下单率 / Δ</th>
+                  <th class="num">美团 入/下</th>
+                  <th class="num">淘宝 入/下</th>
+                  <th class="num">京东 入/下</th>
+                  <th>瓶颈标签</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${tableRows.length ? tableRows.map((s) => {
+                  const isSel = selValidIdx === s.i;
+                  const miniP = (pm) => pm.hasData ? `<span>${funFmtRate(pm.convV, 1)}</span><span class="tbl-meta"> / </span><span>${funFmtRate(pm.convO, 0)}</span>` : `<span class="tbl-meta">—</span>`;
+                  return `<tr class="clickable ${isSel ? "fun-row-sel" : ""}" data-fun-store="${s.i}">
+                    <td><div class="tbl-name">${esc(maskName(s.name))}</div><div class="tbl-meta">${esc(s.city)} · ${esc(s.owner)}</div></td>
+                    <td class="num"><b>${funFmtCnt(s.cur.expDaily)}</b><div class="tbl-meta">${funVolDeltaHtml(s.cur.expDaily, s.prev.expDaily, hasPrev && s.prev.hasData)}</div></td>
+                    <td class="num"><b>${funFmtCnt(s.cur.visDaily)}</b><div class="tbl-meta">${funVolDeltaHtml(s.cur.visDaily, s.prev.visDaily, hasPrev && s.prev.hasData)}</div></td>
+                    <td class="num"><b>${funFmtRate(s.cur.convV, 2)}</b><div class="${hasPrev && s.prev.hasData ? funPpCls(s.cur.convV, s.prev.convV) : "tbl-meta"}">${hasPrev && s.prev.hasData ? funFmtPp(s.cur.convV, s.prev.convV, 2) : "—"}</div></td>
+                    <td class="num"><b>${funFmtRate(s.cur.convO, 1)}</b><div class="${hasPrev && s.prev.hasData ? funPpCls(s.cur.convO, s.prev.convO) : "tbl-meta"}">${hasPrev && s.prev.hasData ? funFmtPp(s.cur.convO, s.prev.convO, 1) : "—"}</div></td>
+                    <td class="num" style="white-space:nowrap;">${miniP(s.platsCur[0])}</td>
+                    <td class="num" style="white-space:nowrap;">${miniP(s.platsCur[1])}</td>
+                    <td class="num" style="white-space:nowrap;">${miniP(s.platsCur[2])}</td>
+                    <td><span class="fun-diag-tag ${s.diag.cls}">${esc(s.diag.label)}</span></td>
+                  </tr>`;
+                }).join("") : `<tr><td colspan="9" style="text-align:center;padding:24px;color:var(--ink-3);">当前筛选下无匹配门店</td></tr>`}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="funPlatPanel">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span>L4 三平台流量与转化深度拆解</span>
+                <span class="var-scope-badge">${esc(scopeLabel)}</span>
+              </h2>
+              <p class="card-sub">${selStoreObj ? `${esc(normCity(selStoreObj.city))} · ${esc(normOwner(selStoreObj.owner))} ｜ ` : ""}本期 ${esc(periodLabel)} vs 上期 ${esc(prevLabel)}${pIdx !== null ? `（顶部筛选当前锁定 ${esc(shortPlat(plats[pIdx]))}，下方仍展示三平台横比）` : ""}</p>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+              ${selStoreObj ? `<button type="button" class="btn btn-sm" id="btnFunScopeBrand">切回全品牌</button>` : ""}
+              ${selStoreObj ? `<button type="button" class="btn btn-sm" data-open-store="${selStoreObj.i}">去 L4 单店体检</button>` : ""}
+              ${selStoreObj ? `<button type="button" class="btn btn-sm btn-primary" data-open-variance-store="${esc(selStoreObj.name)}">去日度涨跌看端口</button>` : ""}
+            </div>
+          </div>
+
+          <div class="g-3" style="margin-bottom:14px;">
+            ${platCards.map((pc) => {
+              const col = varPlatColor(pc.pi);
+              const isDim = pIdx !== null && pIdx !== pc.pi;
+              const isHl = pIdx !== null && pIdx === pc.pi;
+              return `<div class="fun-plat-card ${isDim ? "dimmed" : ""} ${isHl ? "is-hl" : ""}">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                  <div style="display:flex;align-items:center;gap:7px;">
+                    <span style="width:9px;height:9px;border-radius:3px;background:${col};display:inline-block;"></span>
+                    <b style="font-size:14px;">${esc(pc.plat)}</b>
+                  </div>
+                  <span class="badge b-mute">${pc.cur.daysCnt}天 · ${pc.cur.storesCnt}店</span>
+                </div>
+                <div class="g-2" style="gap:8px;">
+                  <div class="mini-stat" style="padding:8px 10px;">
+                    <div class="mini-stat-k">入店率</div>
+                    <div class="mini-stat-v" style="color:var(--teal);">${funFmtRate(pc.cur.convV, 2)}</div>
+                    <div class="${hasPrev && pc.prev.hasData ? funPpCls(pc.cur.convV, pc.prev.convV) : "delta-flat"}" style="font-size:11px;">${hasPrev && pc.prev.hasData ? funFmtPp(pc.cur.convV, pc.prev.convV, 2) : "—"}</div>
+                  </div>
+                  <div class="mini-stat" style="padding:8px 10px;">
+                    <div class="mini-stat-k">下单率</div>
+                    <div class="mini-stat-v" style="color:var(--accent);">${funFmtRate(pc.cur.convO, 1)}</div>
+                    <div class="${hasPrev && pc.prev.hasData ? funPpCls(pc.cur.convO, pc.prev.convO) : "delta-flat"}" style="font-size:11px;">${hasPrev && pc.prev.hasData ? funFmtPp(pc.cur.convO, pc.prev.convO, 1) : "—"}</div>
+                  </div>
+                </div>
+                <div style="font-size:11.5px;color:var(--ink-2);display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px;">
+                  <span>曝光日均 <b>${funFmtCnt(pc.cur.expDaily)}</b> ${funVolDeltaHtml(pc.cur.expDaily, pc.prev.expDaily, hasPrev && pc.prev.hasData)}</span>
+                  <span>进店日均 <b>${funFmtCnt(pc.cur.visDaily)}</b> ${funVolDeltaHtml(pc.cur.visDaily, pc.prev.visDaily, hasPrev && pc.prev.hasData)}</span>
+                </div>
+                <div class="fun-spark-row"><span>入店率走势</span>${buildFunnelMiniSparkSvg(pc.sparkV, "var(--teal)")}</div>
+                <div class="fun-spark-row"><span>下单率走势</span>${buildFunnelMiniSparkSvg(pc.sparkO, "var(--accent)")}</div>
+              </div>`;
+            }).join("")}
+          </div>
+
+          <div class="tbl-wrap">
+            <table class="dt">
+              <thead>
+                <tr>
+                  <th>平台</th>
+                  <th class="num">日均曝光 / 环比</th>
+                  <th class="num">日均进店 / 环比</th>
+                  <th class="num">日均订单 / 环比</th>
+                  <th class="num">入店率（上期 / Δpp）</th>
+                  <th class="num">下单率（上期 / Δpp）</th>
+                  <th class="num">总转化率（曝→单）</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${platCards.map((pc) => `<tr>
+                  <td><span style="display:inline-block;width:7px;height:7px;border-radius:2px;background:${varPlatColor(pc.pi)};margin-right:6px;"></span><b>${esc(pc.plat)}</b></td>
+                  <td class="num"><b>${funFmtCnt(pc.cur.expDaily)}</b><div class="tbl-meta">${funVolDeltaHtml(pc.cur.expDaily, pc.prev.expDaily, hasPrev && pc.prev.hasData)}</div></td>
+                  <td class="num"><b>${funFmtCnt(pc.cur.visDaily)}</b><div class="tbl-meta">${funVolDeltaHtml(pc.cur.visDaily, pc.prev.visDaily, hasPrev && pc.prev.hasData)}</div></td>
+                  <td class="num"><b>${nf(Math.round(pc.cur.ordDaily))}单</b><div class="tbl-meta">${funVolDeltaHtml(pc.cur.ordDaily, pc.prev.ordDaily, hasPrev && pc.prev.hasData)}</div></td>
+                  <td class="num"><b>${funFmtRate(pc.cur.convV, 2)}</b><div class="tbl-meta">${hasPrev && pc.prev.hasData ? `${funFmtRate(pc.prev.convV, 2)} · <span class="${funPpCls(pc.cur.convV, pc.prev.convV)}">${funFmtPp(pc.cur.convV, pc.prev.convV, 2)}</span>` : "无上期"}</div></td>
+                  <td class="num"><b>${funFmtRate(pc.cur.convO, 1)}</b><div class="tbl-meta">${hasPrev && pc.prev.hasData ? `${funFmtRate(pc.prev.convO, 1)} · <span class="${funPpCls(pc.cur.convO, pc.prev.convO)}">${funFmtPp(pc.cur.convO, pc.prev.convO, 1)}</span>` : "无上期"}</div></td>
+                  <td class="num"><b>${funFmtRate(pc.cur.convAll, 2)}</b><div class="${hasPrev && pc.prev.hasData ? funPpCls(pc.cur.convAll, pc.prev.convAll) : "tbl-meta"}">${hasPrev && pc.prev.hasData ? funFmtPp(pc.cur.convAll, pc.prev.convAll, 2) : "—"}</div></td>
+                </tr>`).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
     // ==================== L7：三平台逐笔订单毛利明细（懒加载分片） ====================
     const ORD_CACHE = { manifest: null, loading: false, err: "", pn: {}, chunks: {}, chunkLoading: {}, pnLoading: {} };
     const ORD_PAGE_SIZE = 50;
@@ -5163,7 +6046,7 @@
     function render() {
       syncChrome();
       if (!RAW || !RAW.dates || !RAW.dates.length) { $("#appMain").innerHTML = `<div class="card" style="padding:40px;text-align:center;">数据未载入</div>`; return; }
-      const views = { brand: renderBrand, variance: renderVariance, region: renderRegion, stores: renderStores, store: renderSingleStore, ports: renderPorts, orders: renderOrders, realtime: renderRealtime, deep: renderDeep, anomalies: renderAnomalies, newstores: renderNewStores, tools: renderTools };
+      const views = { brand: renderBrand, variance: renderVariance, funnel: renderFunnel, region: renderRegion, stores: renderStores, store: renderSingleStore, ports: renderPorts, orders: renderOrders, realtime: renderRealtime, deep: renderDeep, anomalies: renderAnomalies, newstores: renderNewStores, tools: renderTools };
       $("#appMain").innerHTML = (views[S.tab] || renderBrand)();
       bindViewEvents();
     }
@@ -5196,6 +6079,22 @@
         const pp = $("#varPortPanel"); if (pp && pp.scrollIntoView) pp.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }));
       const varBrand = $("#btnVarScopeBrand", m); if (varBrand) varBrand.addEventListener("click", () => { S.varSelectedStore = ""; render(); });
+      // 流量转化漏斗事件
+      const funNoSpike = $("#btnFunNoSpike", m); if (funNoSpike) funNoSpike.addEventListener("click", () => { S.noSpike = true; render(); });
+      $$("[data-fun-tmode]", m).forEach((b) => b.addEventListener("click", () => { S.funTrendMode = b.dataset.funTmode; render(); }));
+      $$("[data-fun-metric]", m).forEach((b) => b.addEventListener("click", () => { S.funTrendMetric = b.dataset.funMetric; render(); }));
+      $$("[data-fun-regmode]", m).forEach((b) => b.addEventListener("click", () => { S.funRegMode = b.dataset.funRegmode; S.funRegPick = ""; render(); }));
+      $$("[data-fun-reg]", m).forEach((el) => el.addEventListener("click", () => { const k = el.dataset.funReg; S.funRegPick = S.funRegPick === k ? "" : k; S.funSelectedStoreIdx = null; render(); }));
+      const funRegClr = $("#btnFunRegClear", m); if (funRegClr) funRegClr.addEventListener("click", () => { S.funRegPick = ""; render(); });
+      $$("[data-fun-sf]", m).forEach((b) => b.addEventListener("click", () => { S.funStoreFilter = b.dataset.funSf; render(); }));
+      const funSort = $("#funStoreSort", m); if (funSort) funSort.addEventListener("change", (e) => { S.funStoreSort = e.target.value; render(); });
+      const funSrch = $("#funStoreSearch", m); if (funSrch) funSrch.addEventListener("input", (e) => { S.funStoreSearch = e.target.value; render(); const el = $("#funStoreSearch"); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } });
+      $$("[data-fun-store]", m).forEach((el) => el.addEventListener("click", () => {
+        S.funSelectedStoreIdx = Number(el.dataset.funStore); render();
+        const pp = $("#funPlatPanel"); if (pp && pp.scrollIntoView) pp.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }));
+      const funBrand = $("#btnFunScopeBrand", m); if (funBrand) funBrand.addEventListener("click", () => { S.funSelectedStoreIdx = null; render(); });
+      $$("[data-open-variance-store]", m).forEach((el) => el.addEventListener("click", () => { S.varSelectedStore = el.dataset.openVarianceStore; goTab("variance"); }));
       $$("[data-ord-plat]", m).forEach((b) => b.addEventListener("click", () => {
         S.ordPlat = b.dataset.ordPlat; S.ordView = "sum"; S.ordSi = -1; S.ordCh = -1; S.ordFrom = ""; S.ordTo = ""; S.ordMargin = "all"; S.ordSku = ""; S.ordPage = 0; S.ordOpenIdx = -1; render();
       }));
